@@ -65,15 +65,17 @@ public struct DubbingSettingsPage: View {
 						.font(.footnote)
 						.foregroundStyle(dub.keyOK ? Color.green : Color.orange)
 				}
+				Toggle(tr("Translate with Gemini", "Переклад через Gemini"), isOn: $dub.useGeminiTranslation)
+					.disabled(!dub.hasGeminiKey)
 			} header: {
-				Text(tr("Better translation (optional)", "Якісніший переклад (необов'язково)"))
+				Text(tr("Gemini (optional)", "Gemini (необов'язково)"))
 			} footer: {
-				Text(tr("Without a key the translation is done on your phone, offline. With a key it is done by Gemini, and on the phone if Gemini is unavailable.",
-				        "Без ключа переклад робить сам телефон, без інтернету. З ключем перекладає Gemini, а якщо він недоступний, то телефон."))
+				Text(tr("Both switches below work independently and need a key. Off: the translation is done on your phone, offline. On: Gemini translates, and the phone does it if Gemini is unavailable.",
+				        "Два перемикачі працюють незалежно й потребують ключа. Вимкнено: переклад робить сам телефон, без інтернету. Увімкнено: перекладає Gemini, а якщо він недоступний, то телефон."))
 			}
 
 			Section {
-				Toggle(tr("Gemini voice", "Голос Gemini"), isOn: $dub.useGeminiVoice)
+				Toggle(tr("Speak with Gemini", "Озвучування через Gemini"), isOn: $dub.useGeminiVoice)
 					.disabled(!dub.hasGeminiKey)
 				if dub.useGeminiVoice && dub.hasGeminiKey {
 					Picker(tr("Gemini voice", "Голос Gemini"), selection: $dub.geminiVoice) {

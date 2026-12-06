@@ -73,6 +73,10 @@ public final class DubbingController: ObservableObject {
 			speech.speed = speed
 		}
 	}
+	/// Translate with Gemini (needs the key); otherwise on the device
+	@Published var useGeminiTranslation: Bool {
+		didSet { UserDefaults.standard.set(useGeminiTranslation, forKey: "Dub.geminiTranslation") }
+	}
 	/// Use the Gemini voice (needs the key); otherwise the system voice
 	@Published var useGeminiVoice: Bool {
 		didSet {
@@ -104,6 +108,9 @@ public final class DubbingController: ObservableObject {
 	]
 
 	var hasGeminiKey: Bool { !apiKey.trimmingCharacters(in: .whitespaces).isEmpty }
+
+	/// Gemini translates only when it is switched on AND a key is set
+	private var translatesWithGemini: Bool { useGeminiTranslation && hasGeminiKey }
 
 	// MARK: Internals
 
@@ -137,6 +144,7 @@ public final class DubbingController: ObservableObject {
 		apiKey = d.string(forKey: "UserGeminiAPIKey") ?? ""
 		let savedSpeed = d.double(forKey: "Dub.speed")
 		speed = savedSpeed > 0 ? min(max(savedSpeed, 0.6), 1.4) : 1.0
+		useGeminiTranslation = d.bool(forKey: "Dub.geminiTranslation")
 		useGeminiVoice = d.bool(forKey: "Dub.geminiVoice")
 		geminiVoice = d.string(forKey: "Dub.geminiVoiceName") ?? "Kore"
 		mirrorRegion = region
@@ -336,7 +344,7 @@ public final class DubbingController: ObservableObject {
 			return
 		}
 
-		setStatus(hasGeminiKey ? tr("Translating (Gemini)...", "Переклад (Gemini)...")
+		setStatus(translatesWithGemini ? tr("Translating (Gemini)...", "Переклад (Gemini)...")
 		                       : tr("Translating on the device...", "Переклад на пристрої..."))
 		translate(body, sourceCode: sourceCode) { [weak self] result in
 			guard let self = self else { return }
@@ -359,7 +367,7 @@ public final class DubbingController: ObservableObject {
 	/// With a Gemini key: Gemini first, and on any failure the device. Without a key: the device only.
 	private func translate(_ text: String, sourceCode: String?,
 	                       completion: @escaping (Result<(text: String, provider: String), TranslationFailure>) -> Void) {
-		guard hasGeminiKey else {
+		guard translatesWithGemini else {
 			deviceTranslate(text, sourceCode: sourceCode) { result in
 				completion(result.map { (text: $0, provider: tr("on the device", "на пристрої")) })
 			}
