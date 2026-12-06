@@ -43,7 +43,7 @@ public final class DubbingController: ObservableObject {
 	@Published public var isEnabled: Bool = false {
 		didSet {
 			lock.lock(); mirrorEnabled = isEnabled; lock.unlock()
-			work.async { self.pendingNorm = ""; self.lastSpokenNorm = "" }
+			work.async { self.pendingNorm = ""; self.lastSpokenNorm = ""; self.lastSpeaker = nil }
 			if isEnabled {
 				setStatus(tr("Waiting for subtitles...", "Очікую субтитри..."))
 			} else {
@@ -61,7 +61,30 @@ public final class DubbingController: ObservableObject {
 		}
 	}
 	@Published var apiKey: String {
-		didSet { translator.setApiKey(apiKey) }
+		didSet {
+			translator.setApiKey(apiKey)
+			applyVoiceChoice()
+		}
+	}
+	/// Voice pace multiplier, 1.0 = base pace
+	@Published var speed: Double {
+		didSet {
+			UserDefaults.standard.set(speed, forKey: "Dub.speed")
+			speech.speed = speed
+		}
+	}
+	/// Use the Gemini voice (needs the key); otherwise the system voice
+	@Published var useGeminiVoice: Bool {
+		didSet {
+			UserDefaults.standard.set(useGeminiVoice, forKey: "Dub.geminiVoice")
+			applyVoiceChoice()
+		}
+	}
+	@Published var geminiVoice: String {
+		didSet {
+			UserDefaults.standard.set(geminiVoice, forKey: "Dub.geminiVoiceName")
+			speech.geminiVoice = geminiVoice
+		}
 	}
 	@Published var keyStatus: String = tr("Key not checked", "Ключ не перевірено")
 	@Published var keyOK: Bool = false
@@ -71,6 +94,14 @@ public final class DubbingController: ObservableObject {
 	@Published var voiceInfo: String = ""
 	/// Set when a language pack must be downloaded: the screen shows Apple's download dialog
 	@Published var languagePackRequest: LanguagePackRequest?
+
+	/// Gemini voices offered to the user (names are Google's own)
+	static let geminiVoices: [(id: String, label: String)] = [
+		("Kore", tr("Kore (female)", "Kore (жіночий)")),
+		("Leda", tr("Leda (female)", "Leda (жіночий)")),
+		("Puck", tr("Puck (male)", "Puck (чоловічий)")),
+		("Charon", tr("Charon (male)", "Charon (чоловічий)"))
+	]
 
 	var hasGeminiKey: Bool { !apiKey.trimmingCharacters(in: .whitespaces).isEmpty }
 
@@ -92,6 +123,7 @@ public final class DubbingController: ObservableObject {
 	private var pendingNorm = ""
 	private var lastSpokenNorm = ""
 	private var cache: [String: String] = [:]
+	private var lastSpeaker: String?
 	private var appleBox: Any?
 
 	private init() {
@@ -103,7 +135,17 @@ public final class DubbingController: ObservableObject {
 			region = SubtitleRegion()
 		}
 		apiKey = d.string(forKey: "UserGeminiAPIKey") ?? ""
+		let savedSpeed = d.double(forKey: "Dub.speed")
+		speed = savedSpeed > 0 ? min(max(savedSpeed, 0.6), 1.4) : 1.0
+		useGeminiVoice = d.bool(forKey: "Dub.geminiVoice")
+		geminiVoice = d.string(forKey: "Dub.geminiVoiceName") ?? "Kore"
 		mirrorRegion = region
+		speech.speed = speed
+		speech.geminiVoice = geminiVoice
+		let gemini = translator
+		speech.synthesize = { text, voice, done in gemini.synthesize(text, voice: voice, completion: done) }
+		speech.onNote = { [weak self] note in self?.setStatus(note) }
+		applyVoiceChoice()
 		voiceInfo = speech.voiceDescription
 	}
 
@@ -123,6 +165,11 @@ public final class DubbingController: ObservableObject {
 	func testVoice() {
 		speech.speak(tr("Hello! This is a voice test.", "Привіт! Це перевірка озвучки."))
 		voiceInfo = speech.voiceDescription
+	}
+
+	/// The Gemini voice is used only when it is switched on AND a key is set
+	private func applyVoiceChoice() {
+		speech.useGemini = useGeminiVoice && hasGeminiKey
 	}
 
 	func languagePackFinished() {
@@ -221,6 +268,31 @@ public final class DubbingController: ObservableObject {
 		return dominant.rawValue
 	}
 
+	/// Splits a leading speaker label off a subtitle line.
+	private static func splitSpeaker(_ text: String) -> (speaker: String?, body: String) {
+		let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+		if let colon = t.firstIndex(of: ":"), colon > t.startIndex {
+			let label = String(t[..<colon]).trimmingCharacters(in: .whitespaces)
+			let body = String(t[t.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+			if isSpeakerLabel(label), !body.isEmpty { return (label, body) }
+		}
+		for (open, close) in [("(", ")"), ("[", "]")] {
+			if t.hasPrefix(open), let end = t.firstIndex(of: Character(close)) {
+				let label = String(t[t.index(after: t.startIndex)..<end]).trimmingCharacters(in: .whitespaces)
+				let body = String(t[t.index(after: end)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+				if isSpeakerLabel(label), !body.isEmpty { return (label, body) }
+			}
+		}
+		return (nil, t)
+	}
+
+	/// A short label that looks like a name: up to 3 words, starts with a capital letter, letters/digits/space . ' -
+	private static func isSpeakerLabel(_ s: String) -> Bool {
+		guard !s.isEmpty, s.count <= 24, s.split(separator: " ").count <= 3 else { return false }
+		guard let first = s.first, first.isLetter, !first.isLowercase else { return false }
+		return s.allSatisfy { $0.isLetter || $0.isNumber || " .'-\u{2019}".contains($0) }
+	}
+
 	/// Runs on the work queue.
 	private func handle(_ text: String) {
 		let norm = Self.normalize(text)
@@ -245,30 +317,36 @@ public final class DubbingController: ObservableObject {
 		pendingNorm = ""
 		lastSpokenNorm = norm
 
-		let sourceCode = Self.detectLanguage(text)
+		// "Name: line" / "(Name) line" / "[Name] line": the name is not spoken; a new name means a pause
+		let (speaker, body) = Self.splitSpeaker(text)
+		let changedSpeaker = speaker != nil && speaker != lastSpeaker
+		if let speaker { lastSpeaker = speaker }
+		let bodyNorm = Self.normalize(body)
+
+		let sourceCode = Self.detectLanguage(body)
 		if let sourceCode, sourceCode == TargetLanguage.code {
 			setStatus(tr("Subtitles are already in your language", "Субтитри вже вашою мовою"))
 			finishCycle(after: 0)
 			return
 		}
 
-		if let hit = cache[norm] {
+		if let hit = cache[bodyNorm] {
 			setStatus(tr("Speaking (from memory)", "Озвучую (з пам'яті)"))
-			deliver(hit)
+			deliver(hit, pause: changedSpeaker)
 			return
 		}
 
 		setStatus(hasGeminiKey ? tr("Translating (Gemini)...", "Переклад (Gemini)...")
 		                       : tr("Translating on the device...", "Переклад на пристрої..."))
-		translate(text, sourceCode: sourceCode) { [weak self] result in
+		translate(body, sourceCode: sourceCode) { [weak self] result in
 			guard let self = self else { return }
 			self.work.async {
 				switch result {
 				case .success(let outcome):
-					self.cache[norm] = outcome.text
+					self.cache[bodyNorm] = outcome.text
 					if self.cache.count > 300 { self.cache.removeAll() }
 					self.setStatus(tr("Speaking (", "Озвучую (") + outcome.provider + ")")
-					self.deliver(outcome.text)
+					self.deliver(outcome.text, pause: changedSpeaker)
 				case .failure(let failure):
 					self.lastSpokenNorm = ""   // let the same line be tried again
 					self.setStatus((failure.isQuota ? tr("Limit: ", "Ліміт: ") : tr("Translation error: ", "Помилка перекладу: ")) + failure.message)
@@ -342,43 +420,9 @@ public final class DubbingController: ObservableObject {
 		return created
 	}
 
-	private func deliver(_ translated: String) {
+	private func deliver(_ translated: String, pause: Bool) {
 		onMain { self.lastTranslation = translated }
-		speech.speak(translated)
+		speech.speak(translated, pause: pause)
 		finishCycle(after: 1.0)
-	}
-}
-
-/// Speech in the phone's language. Does NOT touch the audio session: the stream's AudioOutput owns it, the voice plays through it.
-final class SpeechOutput {
-
-	private let synthesizer = AVSpeechSynthesizer()
-
-	private var voice: AVSpeechSynthesisVoice? {
-		AVSpeechSynthesisVoice(language: TargetLanguage.voiceLocale) ?? AVSpeechSynthesisVoice(language: TargetLanguage.code)
-	}
-
-	var voiceDescription: String {
-		if let voice {
-			return tr("Voice: ", "Голос: ") + voice.name
-		}
-		return tr("No voice for your language. Add one: Settings > Accessibility > Spoken Content > Voices",
-		          "Для вашої мови немає голосу. Додайте: Налаштування > Універсальний доступ > Усний вміст > Голоси")
-	}
-
-	func speak(_ text: String) {
-		DispatchQueue.main.async {
-			if self.synthesizer.isSpeaking { self.synthesizer.stopSpeaking(at: .immediate) }
-			let utterance = AVSpeechUtterance(string: text)
-			utterance.rate = min(AVSpeechUtteranceDefaultSpeechRate * 1.1, AVSpeechUtteranceMaximumSpeechRate)
-			utterance.voice = self.voice
-			self.synthesizer.speak(utterance)
-		}
-	}
-
-	func stop() {
-		DispatchQueue.main.async {
-			if self.synthesizer.isSpeaking { self.synthesizer.stopSpeaking(at: .immediate) }
-		}
 	}
 }

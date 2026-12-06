@@ -73,13 +73,29 @@ public struct DubbingSettingsPage: View {
 			}
 
 			Section {
+				Toggle(tr("Gemini voice", "Голос Gemini"), isOn: $dub.useGeminiVoice)
+					.disabled(!dub.hasGeminiKey)
+				if dub.useGeminiVoice && dub.hasGeminiKey {
+					Picker(tr("Gemini voice", "Голос Gemini"), selection: $dub.geminiVoice) {
+						ForEach(DubbingController.geminiVoices, id: \.id) { voice in
+							Text(voice.label).tag(voice.id)
+						}
+					}
+				}
+				VStack(alignment: .leading) {
+					Text(tr("Speed: ", "Швидкість: ") + "\(Int((dub.speed * 100).rounded()))%")
+					Slider(value: $dub.speed, in: 0.6...1.4, step: 0.05)
+				}
 				Button(tr("Test voice", "Перевірити голос")) { dub.testVoice() }
 				Text(dub.voiceInfo).font(.footnote).foregroundStyle(.secondary)
 			} header: {
 				Text(tr("Voice", "Голос"))
+			} footer: {
+				Text(tr("The system voice works without internet. The Gemini voice sounds better but needs a key and internet, and uses the key's daily limit; if it fails, the system voice speaks instead.",
+				        "Системний голос працює без інтернету. Голос Gemini звучить якісніше, але потребує ключа й інтернету та витрачає добовий ліміт ключа; якщо він недоступний, говоритиме системний."))
 			}
 		}
-		.navigationTitle(tr("Translation", "Переклад"))
+		.navigationTitle(tr("Translation and voice", "Переклад і голос"))
 	}
 }
 
@@ -179,6 +195,37 @@ public struct DubbingControlPanel: View {
 
 	public init() {}
 
+	/// Width grows from the centre of the frame (limited by the picture edges)
+	private var widthBinding: Binding<Double> {
+		Binding(
+			get: { dub.region.width },
+			set: { value in
+				let r = dub.region
+				let centre = r.x + r.width / 2
+				let limit = 2 * min(centre, 1 - centre)
+				let width = max(0.05, min(value, limit))
+				var n = r
+				n.width = width
+				n.x = centre - width / 2
+				dub.region = n
+			})
+	}
+
+	/// The bottom edge stays where it is, the top edge moves
+	private var heightBinding: Binding<Double> {
+		Binding(
+			get: { dub.region.height },
+			set: { value in
+				let r = dub.region
+				let bottom = r.y + r.height
+				let height = max(0.03, min(value, bottom))
+				var n = r
+				n.height = height
+				n.y = bottom - height
+				dub.region = n
+			})
+	}
+
 	public var body: some View {
 		VStack(alignment: .leading, spacing: 10) {
 			Button {
@@ -192,10 +239,17 @@ public struct DubbingControlPanel: View {
 			.buttonStyle(.borderedProminent)
 			.tint(dub.isEnabled ? .red : .green)
 
-			Text(tr("Drag the green frame onto the subtitles. Drag its corners to resize.",
-			        "Перетягніть зелену рамку на субтитри. Кутами змінюйте розмір."))
+			Text(tr("Drag the green frame onto the subtitles. Drag its corners or use the sliders to resize.",
+			        "Перетягніть зелену рамку на субтитри. Кутами або повзунками змінюйте розмір."))
 				.font(.footnote)
 				.foregroundStyle(.secondary)
+
+			VStack(alignment: .leading, spacing: 2) {
+				Text(tr("Width: ", "Ширина: ") + "\(Int((dub.region.width * 100).rounded()))%").font(.footnote)
+				Slider(value: widthBinding, in: 0.10...1.0)
+				Text(tr("Height: ", "Висота: ") + "\(Int((dub.region.height * 100).rounded()))%").font(.footnote)
+				Slider(value: heightBinding, in: 0.04...0.60)
+			}
 
 			VStack(alignment: .leading, spacing: 4) {
 				Text(dub.pipelineStatus).font(.subheadline.weight(.semibold))

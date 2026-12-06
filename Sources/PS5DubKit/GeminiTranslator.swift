@@ -177,7 +177,7 @@ final class GeminiTranslator {
 			return
 		}
 		let model = list[index]
-		let prompt = "Translate this video game subtitle into \(TargetLanguage.englishName), concisely and naturally, keeping the meaning. Return only the translation, no comments: \"\(text)\""
+		let prompt = "Translate this video game subtitle into \(TargetLanguage.englishName), concisely and naturally, keeping the meaning. Do not include character names in the translation: if a person is addressed or mentioned by name, leave the name out in a natural way so the sentence still reads correctly. Return only the translation, no comments: \"\(text)\""
 		let body: [String: Any] = ["contents": [["parts": [["text": prompt]]]]]
 		guard let request = makeRequest(path: "models/\(model):generateContent", key: key, body: body) else {
 			completion(.failure(TranslationFailure(message: tr("Could not build the request", "Не вдалося сформувати запит"), isQuota: false)))
@@ -220,5 +220,87 @@ final class GeminiTranslator {
 			}
 			completion(.failure(TranslationFailure(message: tr("Empty answer from \(model)", "Порожня відповідь моделі \(model)"), isQuota: false)))
 		}.resume()
+	}
+
+	// MARK: - Voice (Gemini TTS)
+
+	private let ttsModels = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]
+
+	/// Speech audio (WAV) for a text, in the chosen Gemini voice.
+	func synthesize(_ text: String, voice: String, completion: @escaping (Result<Data, TranslationFailure>) -> Void) {
+		let key = snapshot().key
+		guard !key.isEmpty else {
+			completion(.failure(TranslationFailure(message: tr("Gemini key is not set", "Ключ Gemini не задано"), isQuota: false)))
+			return
+		}
+		speak(text, voice: voice, key: key, index: 0, skipped: [], completion: completion)
+	}
+
+	private func speak(_ text: String, voice: String, key: String, index: Int, skipped: [String],
+	                   completion: @escaping (Result<Data, TranslationFailure>) -> Void) {
+		guard index < ttsModels.count else {
+			completion(.failure(TranslationFailure(message: tr("Voice models unavailable: ", "Моделі голосу недоступні: ") + skipped.joined(separator: ", "), isQuota: true)))
+			return
+		}
+		let model = ttsModels[index]
+		let body: [String: Any] = [
+			"contents": [["parts": [["text": text]]]],
+			"generationConfig": [
+				"responseModalities": ["AUDIO"],
+				"speechConfig": ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": voice]]]
+			]
+		]
+		guard let request = makeRequest(path: "models/\(model):generateContent", key: key, body: body) else {
+			completion(.failure(TranslationFailure(message: tr("Could not build the request", "Не вдалося сформувати запит"), isQuota: false)))
+			return
+		}
+		URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+			guard let self = self else { return }
+			if let error = error {
+				completion(.failure(TranslationFailure(message: tr("Network: ", "Мережа: ") + error.localizedDescription, isQuota: false)))
+				return
+			}
+			guard let http = response as? HTTPURLResponse else {
+				completion(.failure(TranslationFailure(message: tr("Unknown Google response", "Невідома відповідь Google"), isQuota: false)))
+				return
+			}
+			if http.statusCode == 429 || http.statusCode == 404 || http.statusCode == 503 {
+				var next = skipped
+				next.append("\(model): \(http.statusCode)")
+				self.speak(text, voice: voice, key: key, index: index + 1, skipped: next, completion: completion)
+				return
+			}
+			guard http.statusCode == 200 else {
+				completion(.failure(TranslationFailure(message: tr("Google code \(http.statusCode): ", "Google код \(http.statusCode): ") + self.googleMessage(data), isQuota: false)))
+				return
+			}
+			if let data = data,
+			   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+			   let candidates = json["candidates"] as? [[String: Any]],
+			   let content = candidates.first?["content"] as? [String: Any],
+			   let parts = content["parts"] as? [[String: Any]],
+			   let inline = parts.first?["inlineData"] as? [String: Any],
+			   let base64 = inline["data"] as? String,
+			   let audio = Data(base64Encoded: base64) {
+				let mime = inline["mimeType"] as? String ?? ""
+				completion(.success(Self.asWAV(audio, mime: mime)))
+				return
+			}
+			completion(.failure(TranslationFailure(message: tr("No audio in the answer from ", "Немає звуку у відповіді ") + model, isQuota: false)))
+		}.resume()
+	}
+
+	/// The test answer was a ready WAV (24 kHz, mono, 16 bit). If a raw PCM ever comes back, wrap it so the player accepts it.
+	private static func asWAV(_ audio: Data, mime: String) -> Data {
+		if audio.starts(with: [0x52, 0x49, 0x46, 0x46]) { return audio }   // "RIFF"
+		var rate: UInt32 = 24000
+		if let range = mime.range(of: "rate="), let value = UInt32(mime[range.upperBound...].prefix { $0.isNumber }) { rate = value }
+		var header = Data()
+		func u32(_ v: UInt32) { var x = v.littleEndian; header.append(Data(bytes: &x, count: 4)) }
+		func u16(_ v: UInt16) { var x = v.littleEndian; header.append(Data(bytes: &x, count: 2)) }
+		header.append(contentsOf: Array("RIFF".utf8)); u32(UInt32(36 + audio.count))
+		header.append(contentsOf: Array("WAVEfmt ".utf8)); u32(16); u16(1); u16(1); u32(rate); u32(rate * 2); u16(2); u16(16)
+		header.append(contentsOf: Array("data".utf8)); u32(UInt32(audio.count))
+		return header + audio
 	}
 }
