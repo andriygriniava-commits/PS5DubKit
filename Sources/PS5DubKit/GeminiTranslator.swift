@@ -71,29 +71,29 @@ final class GeminiTranslator {
 	func validateKey(completion: @escaping (Bool, String) -> Void) {
 		let key = snapshot().key
 		guard !key.isEmpty else {
-			completion(false, "Ключ порожній")
+			completion(false, tr("Key is empty", "Ключ порожній"))
 			return
 		}
 		guard let listRequest = makeRequest(path: "models?pageSize=200", key: key, body: nil) else {
-			completion(false, "Не вдалося сформувати запит")
+			completion(false, tr("Could not build the request", "Не вдалося сформувати запит"))
 			return
 		}
 		URLSession.shared.dataTask(with: listRequest) { [weak self] data, response, error in
 			guard let self = self else { return }
 			if let error = error {
-				completion(false, "Помилка мережі: \(error.localizedDescription)")
+				completion(false, tr("Network error: ", "Помилка мережі: ") + error.localizedDescription)
 				return
 			}
 			guard let http = response as? HTTPURLResponse else {
-				completion(false, "Невідома відповідь сервера")
+				completion(false, tr("Unknown server response", "Невідома відповідь сервера"))
 				return
 			}
 			guard http.statusCode == 200 else {
 				let details = self.googleMessage(data)
 				if http.statusCode == 400 || http.statusCode == 403 {
-					completion(false, "Невірний ключ Google (код \(http.statusCode)): \(details)")
+					completion(false, tr("Invalid Google key (code \(http.statusCode)): ", "Невірний ключ Google (код \(http.statusCode)): ") + details)
 				} else {
-					completion(false, "Google відповів кодом \(http.statusCode): \(details)")
+					completion(false, tr("Google replied with code \(http.statusCode): ", "Google відповів кодом \(http.statusCode): ") + details)
 				}
 				return
 			}
@@ -110,7 +110,7 @@ final class GeminiTranslator {
 				}
 			}
 			guard !available.isEmpty else {
-				completion(false, "Ключ дійсний, але немає доступних моделей")
+				completion(false, tr("Key is valid but no models are available", "Ключ дійсний, але немає доступних моделей"))
 				return
 			}
 
@@ -129,31 +129,31 @@ final class GeminiTranslator {
 	private func probe(_ list: [String], key: String, index: Int, failures: [String],
 	                   completion: @escaping (Bool, String) -> Void) {
 		guard index < list.count else {
-			completion(false, "Ключ дійсний, але жодна модель не відповіла: " + failures.prefix(4).joined(separator: "; "))
+			completion(false, tr("Key is valid but no model answered: ", "Ключ дійсний, але жодна модель не відповіла: ") + failures.prefix(4).joined(separator: "; "))
 			return
 		}
 		let model = list[index]
 		let body: [String: Any] = ["contents": [["parts": [["text": "Ping"]]]]]
 		guard let request = makeRequest(path: "models/\(model):generateContent", key: key, body: body) else {
-			completion(false, "Не вдалося сформувати запит")
+			completion(false, tr("Could not build the request", "Не вдалося сформувати запит"))
 			return
 		}
 		URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
 			guard let self = self else { return }
 			var failed = failures
 			if let error = error {
-				failed.append("\(model): мережа (\(error.localizedDescription))")
+				failed.append("\(model): " + tr("network", "мережа") + " (\(error.localizedDescription))")
 			} else if let http = response as? HTTPURLResponse {
 				if http.statusCode == 200 {
 					self.storeModels([model] + Array(list.suffix(from: index + 1)))
-					let note = failures.isEmpty ? "" : " (пропущено: \(failures.count))"
-					completion(true, "Ключ працює. Модель: \(model)\(note)")
+					let note = failures.isEmpty ? "" : tr(" (skipped: \(failures.count))", " (пропущено: \(failures.count))")
+					completion(true, tr("Key works. Model: ", "Ключ працює. Модель: ") + "\(model)\(note)")
 					return
 				}
-				let reason = http.statusCode == 429 ? "ліміт вичерпано" : (http.statusCode == 404 ? "недоступна" : "код \(http.statusCode)")
+				let reason = http.statusCode == 429 ? tr("limit reached", "ліміт вичерпано") : (http.statusCode == 404 ? tr("unavailable", "недоступна") : tr("code \(http.statusCode)", "код \(http.statusCode)"))
 				failed.append("\(model): \(reason)")
 			} else {
-				failed.append("\(model): невідома відповідь")
+				failed.append("\(model): " + tr("unknown response", "невідома відповідь"))
 			}
 			self.probe(list, key: key, index: index + 1, failures: failed, completion: completion)
 		}.resume()
@@ -164,7 +164,7 @@ final class GeminiTranslator {
 	func translate(_ text: String, completion: @escaping (Result<String, TranslationFailure>) -> Void) {
 		let snap = snapshot()
 		guard !snap.key.isEmpty else {
-			completion(.failure(TranslationFailure(message: "Ключ Gemini не задано", isQuota: false)))
+			completion(.failure(TranslationFailure(message: tr("Gemini key is not set", "Ключ Gemini не задано"), isQuota: false)))
 			return
 		}
 		attempt(text, key: snap.key, list: snap.models, index: 0, skipped: [], completion: completion)
@@ -173,24 +173,24 @@ final class GeminiTranslator {
 	private func attempt(_ text: String, key: String, list: [String], index: Int, skipped: [String],
 	                     completion: @escaping (Result<String, TranslationFailure>) -> Void) {
 		guard index < list.count else {
-			completion(.failure(TranslationFailure(message: "Усі моделі недоступні: " + skipped.joined(separator: ", "), isQuota: true)))
+			completion(.failure(TranslationFailure(message: tr("All models unavailable: ", "Усі моделі недоступні: ") + skipped.joined(separator: ", "), isQuota: true)))
 			return
 		}
 		let model = list[index]
-		let prompt = "Переклади цей ігровий субтитр українською мовою лаконічно і природно. Поверни лише переклад без коментарів: \"\(text)\""
+		let prompt = "Translate this video game subtitle into \(TargetLanguage.englishName), concisely and naturally, keeping the meaning. Return only the translation, no comments: \"\(text)\""
 		let body: [String: Any] = ["contents": [["parts": [["text": prompt]]]]]
 		guard let request = makeRequest(path: "models/\(model):generateContent", key: key, body: body) else {
-			completion(.failure(TranslationFailure(message: "Не вдалося сформувати запит", isQuota: false)))
+			completion(.failure(TranslationFailure(message: tr("Could not build the request", "Не вдалося сформувати запит"), isQuota: false)))
 			return
 		}
 		URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
 			guard let self = self else { return }
 			if let error = error {
-				completion(.failure(TranslationFailure(message: "Мережа: \(error.localizedDescription)", isQuota: false)))
+				completion(.failure(TranslationFailure(message: tr("Network: ", "Мережа: ") + error.localizedDescription, isQuota: false)))
 				return
 			}
 			guard let http = response as? HTTPURLResponse else {
-				completion(.failure(TranslationFailure(message: "Невідома відповідь Google", isQuota: false)))
+				completion(.failure(TranslationFailure(message: tr("Unknown Google response", "Невідома відповідь Google"), isQuota: false)))
 				return
 			}
 			if http.statusCode == 429 || http.statusCode == 404 {
@@ -200,7 +200,7 @@ final class GeminiTranslator {
 				return
 			}
 			guard http.statusCode == 200 else {
-				completion(.failure(TranslationFailure(message: "Google код \(http.statusCode): \(self.googleMessage(data))", isQuota: false)))
+				completion(.failure(TranslationFailure(message: tr("Google code \(http.statusCode): ", "Google код \(http.statusCode): ") + self.googleMessage(data), isQuota: false)))
 				return
 			}
 			if let data = data,
@@ -218,7 +218,7 @@ final class GeminiTranslator {
 					return
 				}
 			}
-			completion(.failure(TranslationFailure(message: "Порожня відповідь моделі \(model)", isQuota: false)))
+			completion(.failure(TranslationFailure(message: tr("Empty answer from \(model)", "Порожня відповідь моделі \(model)"), isQuota: false)))
 		}.resume()
 	}
 }

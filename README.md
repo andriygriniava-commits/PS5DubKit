@@ -11,8 +11,12 @@ Google Gemini optional with the user's own key) and speaks it (system voice).
 A host app (any Remote Play client, or something else) needs only:
 
 1. `DubbingController.shared.processFrame(pixelBuffer)` for every decoded video frame.
-2. `DubbingSettingsPage()` somewhere in its settings screen.
-3. `DubbingRegionOverlay(videoAspect:)` on top of the video view.
+2. Screens: `DubbingRegionEditor(videoAspect:)` over the video, `DubbingControlPanel()` (start/stop + status),
+   `DubbingSettingsPage()` (optional Gemini key), `DubbingLanguagePackHost()` (Apple's language-pack download dialog).
+3. `DubbingController.shared.stopDubbing()` when the screen closes.
+
+Language: everything is translated INTO the phone's language; the subtitle language is detected automatically.
+UI texts: English, or Ukrainian when the phone is Ukrainian.
 
 The module never touches the host's audio session, networking or UI state.
 
