@@ -1,0 +1,224 @@
+import Foundation
+
+struct TranslationFailure: Error {
+	let message: String
+	/// true: ліміт/недоступність моделей, а не помилка ключа чи мережі
+	let isQuota: Bool
+}
+
+/// Переклад субтитрів через Gemini API (ключ користувача, BYOK).
+/// Моделі не прописані жорстко: ключ перевіряється реальним запитом по черзі до кожної кандидатки,
+/// а під час роботи при 404/429 береться наступна модель зі збереженого списку.
+final class GeminiTranslator {
+
+	private let host = "https://generativelanguage.googleapis.com/v1beta"
+	private let preferred = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash",
+	                         "gemini-3.5-flash", "gemini-3-flash-preview", "gemini-3.1-flash-lite"]
+	private let defaults = UserDefaults.standard
+	private let lock = NSLock()
+	private var apiKey: String
+	private var models: [String]
+
+	init() {
+		apiKey = defaults.string(forKey: "UserGeminiAPIKey") ?? ""
+		models = defaults.stringArray(forKey: "UserGeminiModels") ?? ["gemini-3.6-flash"]
+	}
+
+	func setApiKey(_ key: String) {
+		let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+		lock.lock()
+		apiKey = trimmed
+		lock.unlock()
+		defaults.set(trimmed, forKey: "UserGeminiAPIKey")
+	}
+
+	private func snapshot() -> (key: String, models: [String]) {
+		lock.lock()
+		defer { lock.unlock() }
+		return (apiKey, models)
+	}
+
+	private func storeModels(_ list: [String]) {
+		lock.lock()
+		models = list
+		lock.unlock()
+		defaults.set(list, forKey: "UserGeminiModels")
+	}
+
+	private func googleMessage(_ data: Data?) -> String {
+		guard let data = data,
+		      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+		      let err = json["error"] as? [String: Any],
+		      let message = err["message"] as? String else { return "" }
+		return String(message.prefix(160))
+	}
+
+	private func makeRequest(path: String, key: String, body: [String: Any]?) -> URLRequest? {
+		guard let url = URL(string: "\(host)/\(path)") else { return nil }
+		var request = URLRequest(url: url)
+		request.timeoutInterval = 20
+		request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+		if let body = body {
+			request.httpMethod = "POST"
+			request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+			request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+		}
+		return request
+	}
+
+	// MARK: - Перевірка ключа
+
+	func validateKey(completion: @escaping (Bool, String) -> Void) {
+		let key = snapshot().key
+		guard !key.isEmpty else {
+			completion(false, "Ключ порожній")
+			return
+		}
+		guard let listRequest = makeRequest(path: "models?pageSize=200", key: key, body: nil) else {
+			completion(false, "Не вдалося сформувати запит")
+			return
+		}
+		URLSession.shared.dataTask(with: listRequest) { [weak self] data, response, error in
+			guard let self = self else { return }
+			if let error = error {
+				completion(false, "Помилка мережі: \(error.localizedDescription)")
+				return
+			}
+			guard let http = response as? HTTPURLResponse else {
+				completion(false, "Невідома відповідь сервера")
+				return
+			}
+			guard http.statusCode == 200 else {
+				let details = self.googleMessage(data)
+				if http.statusCode == 400 || http.statusCode == 403 {
+					completion(false, "Невірний ключ Google (код \(http.statusCode)): \(details)")
+				} else {
+					completion(false, "Google відповів кодом \(http.statusCode): \(details)")
+				}
+				return
+			}
+
+			var available: [String] = []
+			if let data = data,
+			   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+			   let items = json["models"] as? [[String: Any]] {
+				for item in items {
+					let methods = item["supportedGenerationMethods"] as? [String] ?? []
+					if methods.contains("generateContent"), let name = item["name"] as? String {
+						available.append(name.replacingOccurrences(of: "models/", with: ""))
+					}
+				}
+			}
+			guard !available.isEmpty else {
+				completion(false, "Ключ дійсний, але немає доступних моделей")
+				return
+			}
+
+			var candidates = self.preferred.filter { available.contains($0) }
+			for name in available {
+				let skip = name.contains("lite") || name.contains("tts") || name.contains("image") || name.contains("omni")
+				if name.contains("flash") && !skip && !candidates.contains(name) {
+					candidates.append(name)
+				}
+			}
+			if candidates.isEmpty { candidates = available }
+			self.probe(candidates, key: key, index: 0, failures: [], completion: completion)
+		}.resume()
+	}
+
+	private func probe(_ list: [String], key: String, index: Int, failures: [String],
+	                   completion: @escaping (Bool, String) -> Void) {
+		guard index < list.count else {
+			completion(false, "Ключ дійсний, але жодна модель не відповіла: " + failures.prefix(4).joined(separator: "; "))
+			return
+		}
+		let model = list[index]
+		let body: [String: Any] = ["contents": [["parts": [["text": "Ping"]]]]]
+		guard let request = makeRequest(path: "models/\(model):generateContent", key: key, body: body) else {
+			completion(false, "Не вдалося сформувати запит")
+			return
+		}
+		URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+			guard let self = self else { return }
+			var failed = failures
+			if let error = error {
+				failed.append("\(model): мережа (\(error.localizedDescription))")
+			} else if let http = response as? HTTPURLResponse {
+				if http.statusCode == 200 {
+					self.storeModels([model] + Array(list.suffix(from: index + 1)))
+					let note = failures.isEmpty ? "" : " (пропущено: \(failures.count))"
+					completion(true, "Ключ працює. Модель: \(model)\(note)")
+					return
+				}
+				let reason = http.statusCode == 429 ? "ліміт вичерпано" : (http.statusCode == 404 ? "недоступна" : "код \(http.statusCode)")
+				failed.append("\(model): \(reason)")
+			} else {
+				failed.append("\(model): невідома відповідь")
+			}
+			self.probe(list, key: key, index: index + 1, failures: failed, completion: completion)
+		}.resume()
+	}
+
+	// MARK: - Переклад
+
+	func translate(_ text: String, completion: @escaping (Result<String, TranslationFailure>) -> Void) {
+		let snap = snapshot()
+		guard !snap.key.isEmpty else {
+			completion(.failure(TranslationFailure(message: "Ключ Gemini не задано", isQuota: false)))
+			return
+		}
+		attempt(text, key: snap.key, list: snap.models, index: 0, skipped: [], completion: completion)
+	}
+
+	private func attempt(_ text: String, key: String, list: [String], index: Int, skipped: [String],
+	                     completion: @escaping (Result<String, TranslationFailure>) -> Void) {
+		guard index < list.count else {
+			completion(.failure(TranslationFailure(message: "Усі моделі недоступні: " + skipped.joined(separator: ", "), isQuota: true)))
+			return
+		}
+		let model = list[index]
+		let prompt = "Переклади цей ігровий субтитр українською мовою лаконічно і природно. Поверни лише переклад без коментарів: \"\(text)\""
+		let body: [String: Any] = ["contents": [["parts": [["text": prompt]]]]]
+		guard let request = makeRequest(path: "models/\(model):generateContent", key: key, body: body) else {
+			completion(.failure(TranslationFailure(message: "Не вдалося сформувати запит", isQuota: false)))
+			return
+		}
+		URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+			guard let self = self else { return }
+			if let error = error {
+				completion(.failure(TranslationFailure(message: "Мережа: \(error.localizedDescription)", isQuota: false)))
+				return
+			}
+			guard let http = response as? HTTPURLResponse else {
+				completion(.failure(TranslationFailure(message: "Невідома відповідь Google", isQuota: false)))
+				return
+			}
+			if http.statusCode == 429 || http.statusCode == 404 {
+				var next = skipped
+				next.append("\(model): \(http.statusCode)")
+				self.attempt(text, key: key, list: list, index: index + 1, skipped: next, completion: completion)
+				return
+			}
+			guard http.statusCode == 200 else {
+				completion(.failure(TranslationFailure(message: "Google код \(http.statusCode): \(self.googleMessage(data))", isQuota: false)))
+				return
+			}
+			if let data = data,
+			   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+			   let candidates = json["candidates"] as? [[String: Any]],
+			   let first = candidates.first,
+			   let content = first["content"] as? [String: Any],
+			   let parts = content["parts"] as? [[String: Any]],
+			   let part = parts.first,
+			   let translated = part["text"] as? String {
+				let cleaned = translated.trimmingCharacters(in: .whitespacesAndNewlines)
+				if !cleaned.isEmpty {
+					if index > 0 { self.storeModels([model] + list.filter { $0 != model }) }
+					completion(.success(cleaned))
+					return
+				}
+			}
+			completion(.failure(TranslationFailure(message: "Порожня відповідь моделі \(model)", isQuota: false)))
+		}.resume()
+	}
+}
