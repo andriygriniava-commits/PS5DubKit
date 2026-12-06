@@ -44,6 +44,9 @@ public final class DubbingController: ObservableObject {
 		didSet {
 			lock.lock(); mirrorEnabled = isEnabled; lock.unlock()
 			work.async { self.pendingNorm = ""; self.lastSpokenNorm = ""; self.lastSpeaker = nil }
+			DubLog.add(isEnabled
+				? "=== Dubbing ON: translation=\(translatesWithGemini ? "Gemini" : "device"), voice=\(useGeminiVoice && hasGeminiKey ? "Gemini" : "system"), speed=\(Int(speed * 100))%"
+				: "=== Dubbing OFF")
 			if isEnabled {
 				setStatus(tr("Waiting for subtitles...", "Очікую субтитри..."))
 			} else {
@@ -123,6 +126,7 @@ public final class DubbingController: ObservableObject {
 	private var mirrorEnabled = false
 	private var mirrorRegion = SubtitleRegion()
 	private var busy = false
+	private var busySince: CFTimeInterval = 0
 	private var lastTick: CFTimeInterval = 0
 	private let interval: CFTimeInterval = 0.5
 
@@ -131,6 +135,7 @@ public final class DubbingController: ObservableObject {
 	private var lastSpokenNorm = ""
 	private var cache: [String: String] = [:]
 	private var lastSpeaker: String?
+	private var lastLoggedOCR = ""
 	private var appleBox: Any?
 
 	private init() {
@@ -199,10 +204,16 @@ public final class DubbingController: ObservableObject {
 	public func processFrame(_ pixelBuffer: CVPixelBuffer) {
 		lock.lock()
 		let now = CACurrentMediaTime()
+		// Watchdog: a cycle that never finished must not freeze the recognition for good
+		if busy && now - busySince > 25 {
+			busy = false
+			DubLog.add("WATCHDOG: the cycle was stuck for \(Int(now - busySince)) s, reset")
+		}
 		let due = mirrorEnabled && !busy && (now - lastTick) >= interval
 		let rect = mirrorRegion
 		if due {
 			lastTick = now
+			busySince = now
 			busy = true
 		}
 		lock.unlock()
@@ -311,6 +322,10 @@ public final class DubbingController: ObservableObject {
 			return
 		}
 		onMain { self.lastRecognized = text }
+		if text != lastLoggedOCR {
+			lastLoggedOCR = text
+			DubLog.add("OCR: \(DubLog.short(text))")
+		}
 		if norm == lastSpokenNorm {
 			finishCycle(after: 0)
 			return
@@ -332,6 +347,7 @@ public final class DubbingController: ObservableObject {
 		let bodyNorm = Self.normalize(body)
 
 		let sourceCode = Self.detectLanguage(body)
+		DubLog.add("Stable text: \(DubLog.short(body)) | language=\(sourceCode ?? "?")\(speaker.map { " | speaker=\($0)\(changedSpeaker ? " (new, pause)" : "")" } ?? "")")
 		if let sourceCode, sourceCode == TargetLanguage.code {
 			setStatus(tr("Subtitles are already in your language", "Субтитри вже вашою мовою"))
 			finishCycle(after: 0)
@@ -346,16 +362,19 @@ public final class DubbingController: ObservableObject {
 
 		setStatus(translatesWithGemini ? tr("Translating (Gemini)...", "Переклад (Gemini)...")
 		                       : tr("Translating on the device...", "Переклад на пристрої..."))
+		let translateStarted = CFAbsoluteTimeGetCurrent()
 		translate(body, sourceCode: sourceCode) { [weak self] result in
 			guard let self = self else { return }
 			self.work.async {
 				switch result {
 				case .success(let outcome):
+					DubLog.add("Translation OK via \(outcome.provider) in \(DubLog.ms(since: translateStarted)) ms: \(DubLog.short(outcome.text))")
 					self.cache[bodyNorm] = outcome.text
 					if self.cache.count > 300 { self.cache.removeAll() }
 					self.setStatus(tr("Speaking (", "Озвучую (") + outcome.provider + ")")
 					self.deliver(outcome.text, pause: changedSpeaker)
 				case .failure(let failure):
+					DubLog.add("Translation FAILED after \(DubLog.ms(since: translateStarted)) ms: \(DubLog.short(failure.message, 200))")
 					self.lastSpokenNorm = ""   // let the same line be tried again
 					self.setStatus((failure.isQuota ? tr("Limit: ", "Ліміт: ") : tr("Translation error: ", "Помилка перекладу: ")) + failure.message)
 					self.finishCycle(after: 2.0)

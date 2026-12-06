@@ -1,5 +1,6 @@
 import SwiftUI
 import Translation
+import UIKit
 
 /// Invisible helper: when a language pack is needed it shows Apple's own download dialog.
 /// Put it anywhere on the dubbing screen.
@@ -95,6 +96,19 @@ public struct DubbingSettingsPage: View {
 			} footer: {
 				Text(tr("The system voice works without internet. The Gemini voice sounds better but needs a key and internet, and uses the key's daily limit; if it fails, the system voice speaks instead.",
 				        "Системний голос працює без інтернету. Голос Gemini звучить якісніше, але потребує ключа й інтернету та витрачає добовий ліміт ключа; якщо він недоступний, говоритиме системний."))
+			}
+
+			Section {
+				NavigationLink {
+					DubbingLogView()
+						.navigationTitle(tr("Log", "Журнал"))
+						.navigationBarTitleDisplayMode(.inline)
+				} label: {
+					Label(tr("Log", "Журнал"), systemImage: "list.bullet.rectangle")
+				}
+			} footer: {
+				Text(tr("Every stage with times and response codes. Copy it or share it to find out why something failed.",
+				        "Кожен етап із часом і кодами відповідей. Скопіюйте або поділіться ним, щоб з'ясувати причину збою."))
 			}
 		}
 		.navigationTitle(tr("Translation and voice", "Переклад і голос"))
@@ -194,6 +208,7 @@ public struct DubbingRegionEditor: View {
 public struct DubbingControlPanel: View {
 
 	@ObservedObject private var dub = DubbingController.shared
+	@State private var showLog = false
 
 	public init() {}
 
@@ -253,6 +268,25 @@ public struct DubbingControlPanel: View {
 				Slider(value: heightBinding, in: 0.04...0.60)
 			}
 
+			Button {
+				showLog = true
+			} label: {
+				Label(tr("Show log", "Показати журнал"), systemImage: "list.bullet.rectangle")
+					.font(.footnote)
+			}
+			.sheet(isPresented: $showLog) {
+				NavigationStack {
+					DubbingLogView()
+						.navigationTitle(tr("Log", "Журнал"))
+						.navigationBarTitleDisplayMode(.inline)
+						.toolbar {
+							ToolbarItem(placement: .confirmationAction) {
+								Button(tr("Close", "Закрити")) { showLog = false }
+							}
+						}
+				}
+			}
+
 			VStack(alignment: .leading, spacing: 4) {
 				Text(dub.pipelineStatus).font(.subheadline.weight(.semibold))
 				Text(tr("Text: ", "Текст: ") + dub.lastRecognized).font(.footnote).lineLimit(2)
@@ -266,4 +300,36 @@ public struct DubbingControlPanel: View {
 public extension DubbingController {
 	/// Stops dubbing when the dubbing screen is closed
 	func stopDubbing() { isEnabled = false }
+}
+
+/// The event log of the pipeline, with copy / share / clear.
+struct DubbingLogView: View {
+
+	@ObservedObject private var log = DubLog.shared
+
+	var body: some View {
+		VStack(spacing: 0) {
+			ScrollViewReader { proxy in
+				ScrollView {
+					Text(log.lines.isEmpty ? tr("The log is empty.", "Журнал порожній.") : log.text)
+						.font(.system(size: 11, design: .monospaced))
+						.frame(maxWidth: .infinity, alignment: .leading)
+						.padding(8)
+						.textSelection(.enabled)
+					Color.clear.frame(height: 1).id("end")
+				}
+				.onChange(of: log.lines.count) { _, _ in
+					proxy.scrollTo("end")
+				}
+			}
+			Divider()
+			HStack(spacing: 20) {
+				Button(tr("Copy", "Копіювати")) { UIPasteboard.general.string = log.text }
+				ShareLink(item: log.text) { Text(tr("Share", "Поділитись")) }
+				Spacer()
+				Button(tr("Clear", "Очистити"), role: .destructive) { log.clear() }
+			}
+			.padding()
+		}
+	}
 }

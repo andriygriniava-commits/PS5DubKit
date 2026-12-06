@@ -52,7 +52,10 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 	func speak(_ text: String, pause: Bool = false) {
 		DispatchQueue.main.async {
 			self.waiting.append(Item(text: text, pause: pause))
-			while self.waiting.count > self.maxWaiting { self.waiting.removeFirst() }
+			while self.waiting.count > self.maxWaiting {
+				let dropped = self.waiting.removeFirst()
+				DubLog.add("Voice: dropped the oldest waiting phrase (queue full): \(DubLog.short(dropped.text, 50))")
+			}
 			if !self.busy { self.next() }
 		}
 	}
@@ -82,13 +85,17 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 			return
 		}
 		let myEpoch = epoch
+		let asked = CFAbsoluteTimeGetCurrent()
+		DubLog.add("Voice: asking Gemini for \(DubLog.short(item.text, 50)) (waiting: \(waiting.count))")
 		synthesize(item.text, geminiVoice) { [weak self] result in
 			DispatchQueue.main.async {
 				guard let self = self, self.epoch == myEpoch else { return }
 				switch result {
 				case .success(let wav):
+					DubLog.add("Voice: Gemini audio ready after \(DubLog.ms(since: asked)) ms")
 					self.play(wav, item: item)
 				case .failure(let failure):
+					DubLog.add("Voice: Gemini FAILED after \(DubLog.ms(since: asked)) ms: \(failure.message). Using the system voice")
 					self.onNote?(tr("Gemini voice failed, using the system voice: ", "Голос Gemini недоступний, звучить системний: ") + failure.message)
 					self.speakWithSystem(item)
 				}
@@ -97,6 +104,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 	}
 
 	private func speakWithSystem(_ item: Item) {
+		DubLog.add("Voice: system voice speaks \(DubLog.short(item.text, 50))")
 		let utterance = AVSpeechUtterance(string: item.text)
 		let wanted = basePace * Float(speed)
 		utterance.rate = min(max(wanted, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
@@ -112,6 +120,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 			created.rate = Float(min(max(speed, 0.5), 2.0))
 			created.delegate = self
 			player = created
+			DubLog.add("Voice: playing the Gemini audio (\(String(format: "%.1f", created.duration)) s)")
 			created.prepareToPlay()
 			if item.pause {
 				created.play(atTime: created.deviceCurrentTime + speakerPause)
@@ -119,6 +128,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 				created.play()
 			}
 		} catch {
+			DubLog.add("Voice: could not play the Gemini audio: \(error.localizedDescription)")
 			onNote?(tr("Could not play the Gemini voice, using the system voice", "Не вдалося відтворити голос Gemini, звучить системний"))
 			speakWithSystem(item)
 		}

@@ -177,6 +177,7 @@ final class GeminiTranslator {
 			return
 		}
 		let model = list[index]
+		let started = CFAbsoluteTimeGetCurrent()
 		let prompt = "Translate this video game subtitle into \(TargetLanguage.englishName), concisely and naturally, keeping the meaning. Do not include character names in the translation: if a person is addressed or mentioned by name, leave the name out in a natural way so the sentence still reads correctly. Return only the translation, no comments: \"\(text)\""
 		let body: [String: Any] = ["contents": [["parts": [["text": prompt]]]]]
 		guard let request = makeRequest(path: "models/\(model):generateContent", key: key, body: body) else {
@@ -186,6 +187,7 @@ final class GeminiTranslator {
 		URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
 			guard let self = self else { return }
 			if let error = error {
+				DubLog.add("Gemini translate \(model) network error after \(DubLog.ms(since: started)) ms: \(error.localizedDescription)")
 				completion(.failure(TranslationFailure(message: tr("Network: ", "Мережа: ") + error.localizedDescription, isQuota: false)))
 				return
 			}
@@ -193,6 +195,7 @@ final class GeminiTranslator {
 				completion(.failure(TranslationFailure(message: tr("Unknown Google response", "Невідома відповідь Google"), isQuota: false)))
 				return
 			}
+			DubLog.add("Gemini translate \(model) -> \(http.statusCode) in \(DubLog.ms(since: started)) ms")
 			if http.statusCode == 429 || http.statusCode == 404 {
 				var next = skipped
 				next.append("\(model): \(http.statusCode)")
@@ -243,6 +246,7 @@ final class GeminiTranslator {
 			return
 		}
 		let model = ttsModels[index]
+		let started = CFAbsoluteTimeGetCurrent()
 		let body: [String: Any] = [
 			"contents": [["parts": [["text": text]]]],
 			"generationConfig": [
@@ -257,6 +261,7 @@ final class GeminiTranslator {
 		URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
 			guard let self = self else { return }
 			if let error = error {
+				DubLog.add("Gemini voice \(model) network error after \(DubLog.ms(since: started)) ms: \(error.localizedDescription)")
 				completion(.failure(TranslationFailure(message: tr("Network: ", "Мережа: ") + error.localizedDescription, isQuota: false)))
 				return
 			}
@@ -264,6 +269,7 @@ final class GeminiTranslator {
 				completion(.failure(TranslationFailure(message: tr("Unknown Google response", "Невідома відповідь Google"), isQuota: false)))
 				return
 			}
+			DubLog.add("Gemini voice \(model) -> \(http.statusCode) in \(DubLog.ms(since: started)) ms, \(data?.count ?? 0) bytes")
 			if http.statusCode == 429 || http.statusCode == 404 || http.statusCode == 503 {
 				var next = skipped
 				next.append("\(model): \(http.statusCode)")
