@@ -60,12 +60,14 @@ public struct DubbingSettingsPage: View {
 						Text(language.name).tag(language.id)
 					}
 				}
-				Toggle(tr("Speak subtitles already in this language", "Озвучувати субтитри, що вже цією мовою"), isOn: $dub.speakSameLanguage)
 			} header: {
 				Text(tr("Language of translation and voice", "Мова перекладу й озвучування"))
 			} footer: {
 				Text(tr("Subtitles are translated into this language and spoken in it. If the subtitles are already in it, they are just spoken.",
-				        "Субтитри перекладаються цією мовою й нею озвучуються. Якщо субтитри вже цією мовою, вони просто озвучуються."))
+				        "Субтитри перекладаються цією мовою й нею озвучуються. Якщо субтитри вже цією мовою, вони просто озвучуються.")
+				     + "\n\n"
+				     + tr("You can change the voice or add new ones in the phone's Settings: Accessibility > Read & Speak (Spoken Content on older iOS) > Voices. Some App Store apps provide additional voices.",
+				          "Голос можна змінити або додати нові: Параметри → Доступність → Читання і мовлення → Голоси. Додаткові голоси дають деякі додатки з App Store."))
 			}
 
 			Section {
@@ -85,10 +87,13 @@ public struct DubbingSettingsPage: View {
 				Toggle(tr("Translate with Gemini", "Переклад через Gemini"), isOn: $dub.useGeminiTranslation)
 					.disabled(!dub.hasGeminiKey)
 			} header: {
-				Text(tr("Gemini (optional)", "Gemini (необов'язково)"))
+				Text(tr("Gemini (optional): better translation and voice", "Gemini (необов'язково): кращий переклад і озвучування"))
 			} footer: {
-				Text(tr("Both switches below work independently and need a key. Off: the translation is done on your phone, offline. On: Gemini translates, and the phone does it if Gemini is unavailable.",
-				        "Два перемикачі працюють незалежно й потребують ключа. Вимкнено: переклад робить сам телефон, без інтернету. Увімкнено: перекладає Gemini, а якщо він недоступний, то телефон."))
+				Text(tr("Gemini gives a better translation and voice. It needs a Google key, and the free daily limit is small, so the phone takes over when it runs out.",
+				        "Gemini дає кращий переклад і озвучування. Потрібен ключ Google; безкоштовний ліміт обмежений, тому коли він закінчується, працює телефон.")
+				     + "\n\n"
+				     + tr("The two switches work independently. Off: the translation is done on your phone, offline. On: Gemini translates, and the phone does it if Gemini is unavailable.",
+				          "Два перемикачі працюють незалежно. Вимкнено: переклад робить сам телефон, без інтернету. Увімкнено: перекладає Gemini, а якщо він недоступний, то телефон."))
 			}
 
 			Section {
@@ -101,19 +106,25 @@ public struct DubbingSettingsPage: View {
 						}
 					}
 				}
-				VStack(alignment: .leading) {
-					Text(tr("Speed: ", "Швидкість: ") + "\(Int((dub.speed * 100).rounded()))%")
-					Slider(value: $dub.speed, in: 0.6...1.4, step: 0.05)
+				if dub.useGeminiVoice && dub.hasGeminiKey, let until = dub.voiceBlockedUntil, until > Date() {
+					Text(limitText(until))
+						.font(.footnote)
+						.foregroundStyle(.orange)
 				}
-				if dub.useGeminiVoice && dub.hasGeminiKey {
-					if let until = dub.voiceBlockedUntil, until > Date() {
-						Text(tr("Gemini voice limit reached until ", "Ліміт голосу Gemini вичерпано до ") + timeText(until))
-							.font(.footnote)
-							.foregroundStyle(.orange)
+				Button {
+					UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+					dub.testVoice()
+				} label: {
+					HStack {
+						if dub.isTesting { ProgressView() }
+						Text(dub.isTesting ? tr("Speaking...", "Говорю...") : tr("Test voice", "Перевірити голос"))
 					}
-					Button(tr("Check Gemini voice now", "Перевірити голос Gemini зараз")) { dub.recheckGeminiVoice() }
+					.frame(maxWidth: .infinity)
 				}
-				Button(tr("Test voice", "Перевірити голос")) { dub.testVoice() }
+				.disabled(dub.isTesting)
+				if !dub.testResult.isEmpty {
+					Text(dub.testResult).font(.footnote).foregroundStyle(.secondary)
+				}
 				Text(dub.voiceInfo).font(.footnote).foregroundStyle(.secondary)
 			} header: {
 				Text(tr("Voice", "Голос"))
@@ -135,7 +146,7 @@ public struct DubbingSettingsPage: View {
 				        "Кожен етап із часом і кодами відповідей. Скопіюйте або поділіться ним, щоб з'ясувати причину збою."))
 			}
 		}
-		.navigationTitle(tr("Translation and voice", "Переклад і голос"))
+		.navigationTitle(tr("Language and voice", "Мова та голос"))
 	}
 }
 
@@ -279,6 +290,11 @@ public struct DubbingControlPanel: View {
 			}
 			.buttonStyle(.borderedProminent)
 			.tint(dub.isEnabled ? .red : .green)
+
+			VStack(alignment: .leading, spacing: 2) {
+				Text(tr("Voice speed: ", "Швидкість голосу: ") + "\(Int((dub.speed * 100).rounded()))%").font(.footnote)
+				Slider(value: $dub.speed, in: 0.6...1.4, step: 0.05)
+			}
 
 			Text(tr("Drag the green frame onto the subtitles. Drag its corners or use the sliders to resize.",
 			        "Перетягніть зелену рамку на субтитри. Кутами або повзунками змінюйте розмір."))

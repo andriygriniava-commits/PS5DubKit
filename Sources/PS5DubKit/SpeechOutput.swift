@@ -24,6 +24,10 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 	/// Until when the Gemini voice is paused (quota used up); nil = available
 	var blockedUntil: (() -> Date?)?
 	private var limitAnnounced = false
+	/// Called when a phrase starts: which voice speaks it (for the test button)
+	var onVoiceUsed: ((String) -> Void)?
+	/// Called when everything queued has been spoken
+	var onIdle: (() -> Void)?
 
 	private let synthesizer = AVSpeechSynthesizer()
 	private var player: AVAudioPlayer?
@@ -49,12 +53,14 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 		if let voice {
 			return tr("System voice: ", "Системний голос: ") + voice.name
 		}
-		return tr("No voice for your language. Add one: Settings > Accessibility > Spoken Content > Voices",
-		          "Для вашої мови немає голосу. Додайте: Налаштування > Універсальний доступ > Усний вміст > Голоси")
+		return tr("No voice for your language. Add one: Settings > Accessibility > Read & Speak > Voices",
+		          "Для вашої мови немає голосу. Додайте: Параметри → Доступність → Читання і мовлення → Голоси")
 	}
 
 	/// `pause`: a different character starts talking, so wait a moment first.
-	func speak(_ text: String, pause: Bool = false) {
+	func speak(_ raw: String, pause: Bool = false) {
+		let text = speechClean(raw)
+		guard !text.isEmpty else { return }
 		DispatchQueue.main.async {
 			self.waiting.append(Item(text: text, pause: pause))
 			while self.waiting.count > self.maxWaiting {
@@ -81,9 +87,11 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 	private func next() {
 		guard !waiting.isEmpty else {
 			busy = false
+			onIdle?()
 			return
 		}
 		busy = true
+		ensurePlaybackSession()
 		let item = waiting.removeFirst()
 		guard useGemini, let synthesize else {
 			speakWithSystem(item)
@@ -93,7 +101,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 		if let until = blockedUntil?(), until > Date() {
 			if !limitAnnounced {
 				limitAnnounced = true
-				let note = tr("Gemini voice limit reached until ", "Ліміт голосу Gemini вичерпано до ") + timeText(until)
+				let note = limitText(until)
 				DubLog.add("Voice: " + note + ". The system voice speaks, no requests are sent")
 				onNote?(note)
 			}
@@ -120,8 +128,23 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 		}
 	}
 
+	/// Outside a stream the app's audio session is the default one, which obeys the silent switch and can play quietly.
+	/// Playback category: sound does not depend on the silent switch. The stream sets the same category itself, so nothing conflicts.
+	private func ensurePlaybackSession() {
+		let session = AVAudioSession.sharedInstance()
+		if session.category == .playback || session.category == .playAndRecord { return }
+		do {
+			try session.setCategory(.playback, mode: .default, options: [])
+			try session.setActive(true)
+			DubLog.add("Voice: audio session set to playback")
+		} catch {
+			DubLog.add("Voice: could not set the audio session: \(error.localizedDescription)")
+		}
+	}
+
 	private func speakWithSystem(_ item: Item) {
 		DubLog.add("Voice: system voice speaks \(DubLog.short(item.text, 50))")
+		onVoiceUsed?(tr("system voice", "системний голос") + (voice.map { " (\($0.name))" } ?? ""))
 		let utterance = AVSpeechUtterance(string: item.text)
 		let wanted = basePace * Float(speed)
 		utterance.rate = min(max(wanted, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
@@ -137,12 +160,18 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 			created.rate = min(max(Float(speed) * geminiBaseRate, 0.5), 2.0)
 			created.delegate = self
 			player = created
-			DubLog.add("Voice: playing the Gemini audio (\(String(format: "%.1f", created.duration)) s)")
 			created.prepareToPlay()
+			let started: Bool
 			if item.pause {
-				created.play(atTime: created.deviceCurrentTime + speakerPause)
+				started = created.play(atTime: created.deviceCurrentTime + speakerPause)
 			} else {
-				created.play()
+				started = created.play()
+			}
+			DubLog.add("Voice: play() returned \(started), Gemini audio \(String(format: "%.1f", created.duration)) s, volume \(created.volume), output: \(AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portName }.joined(separator: ","))")
+			onVoiceUsed?("Gemini (\(geminiVoice))")
+			if !started {
+				DubLog.add("Voice: Gemini audio did not start, using the system voice")
+				speakWithSystem(item)
 			}
 		} catch {
 			DubLog.add("Voice: could not play the Gemini audio: \(error.localizedDescription)")
@@ -162,6 +191,12 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 	}
 
 	func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+		DubLog.add("Voice: Gemini audio finished (success=\(flag))")
+		DispatchQueue.main.async { self.next() }
+	}
+
+	func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+		DubLog.add("Voice: Gemini audio decode error: \(error?.localizedDescription ?? "?")")
 		DispatchQueue.main.async { self.next() }
 	}
 }

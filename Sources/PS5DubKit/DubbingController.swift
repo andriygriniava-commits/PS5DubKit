@@ -81,10 +81,9 @@ public final class DubbingController: ObservableObject {
 			DubLog.add("Target language: " + (TargetLanguage.isSystem ? "system (\(TargetLanguage.code))" : TargetLanguage.code))
 		}
 	}
-	/// Speak subtitles that are already in the target language (without translating)
-	@Published var speakSameLanguage: Bool {
-		didSet { UserDefaults.standard.set(speakSameLanguage, forKey: "Dub.speakSame") }
-	}
+	/// The voice test is running / which voice spoke
+	@Published var isTesting = false
+	@Published var testResult = ""
 	/// Until when the Gemini voice is paused because its quota is used up
 	@Published var voiceBlockedUntil: Date?
 	/// Voice pace multiplier, 1.0 = base pace
@@ -171,7 +170,6 @@ public final class DubbingController: ObservableObject {
 		let savedSpeed = d.double(forKey: "Dub.speed")
 		speed = savedSpeed > 0 ? min(max(savedSpeed, 0.6), 1.4) : 1.0
 		targetLanguage = d.string(forKey: TargetLanguage.storageKey) ?? TargetLanguage.systemChoice
-		speakSameLanguage = d.object(forKey: "Dub.speakSame") == nil ? true : d.bool(forKey: "Dub.speakSame")
 		useGeminiTranslation = d.bool(forKey: "Dub.geminiTranslation")
 		useGeminiVoice = d.bool(forKey: "Dub.geminiVoice")
 		geminiVoice = d.string(forKey: "Dub.geminiVoiceName") ?? "Kore"
@@ -182,6 +180,14 @@ public final class DubbingController: ObservableObject {
 		speech.synthesize = { text, voice, done in gemini.synthesize(text, voice: voice, completion: done) }
 		speech.onNote = { [weak self] note in self?.setStatus(note) }
 		speech.blockedUntil = { gemini.voiceBlockedUntil }
+		speech.onVoiceUsed = { [weak self] name in
+			guard let self = self, self.isTesting else { return }
+			self.testResult = tr("Spoken by: ", "Говорить: ") + name
+		}
+		speech.onIdle = { [weak self] in
+			guard let self = self, self.isTesting else { return }
+			self.isTesting = false
+		}
 		voiceBlockedUntil = gemini.voiceBlockedUntil
 		gemini.onVoiceBlockChanged = { [weak self] until in self?.voiceBlockedUntil = until }
 		applyVoiceChoice()
@@ -201,16 +207,19 @@ public final class DubbingController: ObservableObject {
 		}
 	}
 
+	/// The test button: lifts the Gemini pause, speaks a short phrase and tells which voice spoke it
 	func testVoice() {
-		speech.speak(tr("Hello! This is a voice test.", "Привіт! Це перевірка озвучки."))
-		voiceInfo = speech.voiceDescription
-	}
-
-	/// The user asks to check the Gemini voice right now: the pause is lifted and a short phrase is spoken
-	func recheckGeminiVoice() {
+		guard !isTesting else { return }
+		isTesting = true
+		testResult = tr("Speaking...", "Говорю...")
 		translator.clearVoiceBlock()
-		DubLog.add("Voice: limit check requested by the user")
-		speech.speak(tr("Voice check.", "Перевірка голосу."))
+		DubLog.add("Voice: test requested by the user")
+		voiceInfo = speech.voiceDescription
+		speech.speak(tr("Hello! This is a voice test.", "Привіт! Це перевірка озвучки."))
+		// Safety: the button must never stay blocked
+		DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+			if self?.isTesting == true { self?.isTesting = false }
+		}
 	}
 
 	/// The Gemini voice is used only when it is switched on AND a key is set
@@ -527,14 +536,9 @@ public final class DubbingController: ObservableObject {
 
 		// Subtitles already in the target language: speak them as they are (if the user wants), no translation
 		if let sourceCode, TargetLanguage.base(of: sourceCode) == TargetLanguage.baseCode {
-			if speakSameLanguage {
-				DubLog.add("Subtitles are already in the target language: speaking without translation")
-				setStatus(tr("Speaking (no translation needed)", "Озвучую (переклад не потрібен)"))
-				deliver(body, pause: changedSpeaker, norm: bodyNorm, done: done)
-			} else {
-				setStatus(tr("Subtitles are already in your language", "Субтитри вже вашою мовою"))
-				done()
-			}
+			DubLog.add("Subtitles are already in the target language: speaking without translation")
+			setStatus(tr("Speaking (no translation needed)", "Озвучую (переклад не потрібен)"))
+			deliver(body, pause: changedSpeaker, norm: bodyNorm, done: done)
 			return
 		}
 

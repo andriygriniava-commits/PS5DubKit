@@ -15,6 +15,26 @@ func timeText(_ date: Date) -> String {
 	return f.string(from: date)
 }
 
+/// Text about the Gemini voice limit: seconds for a short pause (per-minute limit), a time for a long one (daily limit)
+func limitText(_ until: Date) -> String {
+	let seconds = Int(until.timeIntervalSinceNow.rounded(.up))
+	if seconds <= 90 {
+		let n = max(seconds, 1)
+		return tr("Gemini voice limit, retry in \(n) s", "Ліміт голосу Gemini, спробую за \(n) с")
+	}
+	return tr("Gemini voice limit reached until ", "Ліміт голосу Gemini вичерпано до ") + timeText(until)
+}
+
+/// Removes ellipses (the voice must not read them): a short pause stays in the middle, nothing at the end
+func speechClean(_ text: String) -> String {
+	var t = text.replacingOccurrences(of: "\u{2026}", with: "...")
+	t = t.replacingOccurrences(of: "\\.{2,}", with: ",", options: .regularExpression)
+	t = t.replacingOccurrences(of: "\\s*,(\\s*,)+", with: ",", options: .regularExpression)
+	t = t.replacingOccurrences(of: "([.!?]),", with: "$1", options: .regularExpression)
+	t = t.trimmingCharacters(in: CharacterSet(charactersIn: ", ").union(.whitespacesAndNewlines))
+	return t
+}
+
 /// A language the user can choose for the translation and the voice.
 struct DubbingLanguage: Identifiable {
 	let id: String
