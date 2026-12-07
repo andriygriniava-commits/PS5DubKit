@@ -21,6 +21,9 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 	var synthesize: ((String, String, @escaping (Result<Data, TranslationFailure>) -> Void) -> Void)?
 	/// Short messages for the status line (e.g. the Gemini voice failed)
 	var onNote: ((String) -> Void)?
+	/// Until when the Gemini voice is paused (quota used up); nil = available
+	var blockedUntil: (() -> Date?)?
+	private var limitAnnounced = false
 
 	private let synthesizer = AVSpeechSynthesizer()
 	private var player: AVAudioPlayer?
@@ -28,7 +31,9 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 	private var busy = false
 	private var epoch = 0
 	private let maxWaiting = 2
-	private let basePace: Float = 0.46
+	/// The base pace is the iOS default (a little faster than before, by the user's request)
+	private let basePace: Float = 0.50
+	private let geminiBaseRate: Float = 1.08
 	private let speakerPause: TimeInterval = 0.7
 
 	override init() {
@@ -84,6 +89,18 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 			speakWithSystem(item)
 			return
 		}
+		// Quota used up: no requests until Google allows again, the system voice speaks meanwhile
+		if let until = blockedUntil?(), until > Date() {
+			if !limitAnnounced {
+				limitAnnounced = true
+				let note = tr("Gemini voice limit reached until ", "Ліміт голосу Gemini вичерпано до ") + timeText(until)
+				DubLog.add("Voice: " + note + ". The system voice speaks, no requests are sent")
+				onNote?(note)
+			}
+			speakWithSystem(item)
+			return
+		}
+		limitAnnounced = false
 		let myEpoch = epoch
 		let asked = CFAbsoluteTimeGetCurrent()
 		DubLog.add("Voice: asking Gemini for \(DubLog.short(item.text, 50)) (waiting: \(waiting.count))")
@@ -117,7 +134,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 		do {
 			let created = try AVAudioPlayer(data: wav)
 			created.enableRate = true
-			created.rate = Float(min(max(speed, 0.5), 2.0))
+			created.rate = min(max(Float(speed) * geminiBaseRate, 0.5), 2.0)
 			created.delegate = self
 			player = created
 			DubLog.add("Voice: playing the Gemini audio (\(String(format: "%.1f", created.duration)) s)")

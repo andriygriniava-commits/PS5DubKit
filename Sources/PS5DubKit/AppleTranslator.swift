@@ -11,11 +11,12 @@ actor AppleTranslator {
 	func translate(_ text: String, fromCode source: String) async -> Result<String, TranslationFailure> {
 		do {
 			let session: TranslationSession
-			if let cached = sessions[source] {
+			let key = source + ">" + TargetLanguage.code
+			if let cached = sessions[key] {
 				session = cached
 			} else {
 				session = TranslationSession(installedSource: Locale.Language(identifier: source), target: TargetLanguage.language)
-				sessions[source] = session
+				sessions[key] = session
 			}
 			let response = try await session.translate(text)
 			let cleaned = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -24,7 +25,7 @@ actor AppleTranslator {
 			}
 			return .success(cleaned)
 		} catch {
-			sessions[source] = nil
+			sessions[source + ">" + TargetLanguage.code] = nil
 			return .failure(TranslationFailure(message: tr("On-device: ", "На пристрої: ") + error.localizedDescription, isQuota: false))
 		}
 	}

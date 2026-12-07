@@ -53,6 +53,22 @@ public struct DubbingSettingsPage: View {
 	public var body: some View {
 		Form {
 			Section {
+				Picker(tr("Language", "Мова"), selection: $dub.targetLanguage) {
+					Text(tr("System language", "Мова системи") + " (" + (Locale.current.localizedString(forLanguageCode: TargetLanguage.systemCode) ?? TargetLanguage.systemCode) + ")")
+						.tag(TargetLanguage.systemChoice)
+					ForEach(dubbingTargetLanguages) { language in
+						Text(language.name).tag(language.id)
+					}
+				}
+				Toggle(tr("Speak subtitles already in this language", "Озвучувати субтитри, що вже цією мовою"), isOn: $dub.speakSameLanguage)
+			} header: {
+				Text(tr("Language of translation and voice", "Мова перекладу й озвучування"))
+			} footer: {
+				Text(tr("Subtitles are translated into this language and spoken in it. If the subtitles are already in it, they are just spoken.",
+				        "Субтитри перекладаються цією мовою й нею озвучуються. Якщо субтитри вже цією мовою, вони просто озвучуються."))
+			}
+
+			Section {
 				SecureField(tr("Gemini API key", "Ключ Gemini API"), text: $dub.apiKey)
 					.textInputAutocapitalization(.never)
 					.autocorrectionDisabled()
@@ -88,6 +104,14 @@ public struct DubbingSettingsPage: View {
 				VStack(alignment: .leading) {
 					Text(tr("Speed: ", "Швидкість: ") + "\(Int((dub.speed * 100).rounded()))%")
 					Slider(value: $dub.speed, in: 0.6...1.4, step: 0.05)
+				}
+				if dub.useGeminiVoice && dub.hasGeminiKey {
+					if let until = dub.voiceBlockedUntil, until > Date() {
+						Text(tr("Gemini voice limit reached until ", "Ліміт голосу Gemini вичерпано до ") + timeText(until))
+							.font(.footnote)
+							.foregroundStyle(.orange)
+					}
+					Button(tr("Check Gemini voice now", "Перевірити голос Gemini зараз")) { dub.recheckGeminiVoice() }
 				}
 				Button(tr("Test voice", "Перевірити голос")) { dub.testVoice() }
 				Text(dub.voiceInfo).font(.footnote).foregroundStyle(.secondary)

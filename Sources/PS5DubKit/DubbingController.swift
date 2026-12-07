@@ -43,7 +43,10 @@ public final class DubbingController: ObservableObject {
 	@Published public var isEnabled: Bool = false {
 		didSet {
 			lock.lock(); mirrorEnabled = isEnabled; lock.unlock()
-			work.async { self.pendingNorm = ""; self.lastSpokenNorm = ""; self.lastSpeaker = nil }
+			work.async {
+				self.pendingNorm = ""; self.lastSpokenNorm = ""; self.lastSpeaker = nil
+				self.lastLanguage = nil; self.recentSpoken.removeAll(); self.knownSpeakers.removeAll()
+			}
 			DubLog.add(isEnabled
 				? "=== Dubbing ON: translation=\(translatesWithGemini ? "Gemini" : "device"), voice=\(useGeminiVoice && hasGeminiKey ? "Gemini" : "system"), speed=\(Int(speed * 100))%"
 				: "=== Dubbing OFF")
@@ -69,6 +72,21 @@ public final class DubbingController: ObservableObject {
 			applyVoiceChoice()
 		}
 	}
+	/// "system" (the phone's language) or a language code: translation and voice go into this language
+	@Published var targetLanguage: String {
+		didSet {
+			UserDefaults.standard.set(targetLanguage, forKey: TargetLanguage.storageKey)
+			work.async { self.cache.removeAll(); self.recentSpoken.removeAll() }
+			voiceInfo = speech.voiceDescription
+			DubLog.add("Target language: " + (TargetLanguage.isSystem ? "system (\(TargetLanguage.code))" : TargetLanguage.code))
+		}
+	}
+	/// Speak subtitles that are already in the target language (without translating)
+	@Published var speakSameLanguage: Bool {
+		didSet { UserDefaults.standard.set(speakSameLanguage, forKey: "Dub.speakSame") }
+	}
+	/// Until when the Gemini voice is paused because its quota is used up
+	@Published var voiceBlockedUntil: Date?
 	/// Voice pace multiplier, 1.0 = base pace
 	@Published var speed: Double {
 		didSet {
@@ -136,6 +154,9 @@ public final class DubbingController: ObservableObject {
 	private var cache: [String: String] = [:]
 	private var lastSpeaker: String?
 	private var lastLoggedOCR = ""
+	private var lastLanguage: String?
+	private var knownSpeakers: [String] = []
+	private var recentSpoken: [(norm: String, time: CFTimeInterval)] = []
 	private var appleBox: Any?
 
 	private init() {
@@ -149,6 +170,8 @@ public final class DubbingController: ObservableObject {
 		apiKey = d.string(forKey: "UserGeminiAPIKey") ?? ""
 		let savedSpeed = d.double(forKey: "Dub.speed")
 		speed = savedSpeed > 0 ? min(max(savedSpeed, 0.6), 1.4) : 1.0
+		targetLanguage = d.string(forKey: TargetLanguage.storageKey) ?? TargetLanguage.systemChoice
+		speakSameLanguage = d.object(forKey: "Dub.speakSame") == nil ? true : d.bool(forKey: "Dub.speakSame")
 		useGeminiTranslation = d.bool(forKey: "Dub.geminiTranslation")
 		useGeminiVoice = d.bool(forKey: "Dub.geminiVoice")
 		geminiVoice = d.string(forKey: "Dub.geminiVoiceName") ?? "Kore"
@@ -158,6 +181,9 @@ public final class DubbingController: ObservableObject {
 		let gemini = translator
 		speech.synthesize = { text, voice, done in gemini.synthesize(text, voice: voice, completion: done) }
 		speech.onNote = { [weak self] note in self?.setStatus(note) }
+		speech.blockedUntil = { gemini.voiceBlockedUntil }
+		voiceBlockedUntil = gemini.voiceBlockedUntil
+		gemini.onVoiceBlockChanged = { [weak self] until in self?.voiceBlockedUntil = until }
 		applyVoiceChoice()
 		voiceInfo = speech.voiceDescription
 	}
@@ -178,6 +204,13 @@ public final class DubbingController: ObservableObject {
 	func testVoice() {
 		speech.speak(tr("Hello! This is a voice test.", "Привіт! Це перевірка озвучки."))
 		voiceInfo = speech.voiceDescription
+	}
+
+	/// The user asks to check the Gemini voice right now: the pause is lifted and a short phrase is spoken
+	func recheckGeminiVoice() {
+		translator.clearVoiceBlock()
+		DubLog.add("Voice: limit check requested by the user")
+		speech.speak(tr("Voice check.", "Перевірка голосу."))
 	}
 
 	/// The Gemini voice is used only when it is switched on AND a key is set
@@ -279,22 +312,103 @@ public final class DubbingController: ObservableObject {
 		return out.split(separator: " ").joined(separator: " ")
 	}
 
-	/// Language code of the recognised text (e.g. "en"), nil if it cannot be determined
-	private static func detectLanguage(_ text: String) -> String? {
+	/// Language of the recognised text and how sure the system is (0...1)
+	private static func detectLanguage(_ text: String) -> (code: String?, confidence: Double) {
 		let recognizer = NLLanguageRecognizer()
 		recognizer.processString(text)
-		guard let dominant = recognizer.dominantLanguage, dominant != .undetermined else { return nil }
-		return dominant.rawValue
+		guard let dominant = recognizer.dominantLanguage, dominant != .undetermined else { return (nil, 0) }
+		let confidence = recognizer.languageHypotheses(withMaximum: 1)[dominant] ?? 0
+		return (dominant.rawValue, confidence)
 	}
 
-	/// Splits a leading speaker label off a subtitle line.
-	private static func splitSpeaker(_ text: String) -> (speaker: String?, body: String) {
-		let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-		if let colon = t.firstIndex(of: ":"), colon > t.startIndex {
-			let label = String(t[..<colon]).trimmingCharacters(in: .whitespaces)
-			let body = String(t[t.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-			if isSpeakerLabel(label), !body.isEmpty { return (label, body) }
+	/// Drops stray one-character tokens that come from button icons or recognition noise
+	/// (a capital G or C instead of a button, arrows, bullets). Real one-letter words stay.
+	private static func cleanBody(_ s: String) -> String {
+		let keepPunctuation = CharacterSet(charactersIn: ".,!?:;-–—'\"…&")
+		var out: [Substring] = []
+		for token in s.split(whereSeparator: { $0.isWhitespace }) {
+			if token.count == 1, let ch = token.first {
+				if ch.isLetter {
+					if ch.isASCII && ch.isUppercase && !"AIOYWZE".contains(ch) { continue }
+				} else if !ch.isNumber {
+					if !ch.unicodeScalars.allSatisfy({ keepPunctuation.contains($0) }) { continue }
+				}
+			}
+			out.append(token)
 		}
+		return out.joined(separator: " ")
+	}
+
+	private static func distance(_ a: String, _ b: String) -> Int {
+		let x = Array(a), y = Array(b)
+		if x.isEmpty { return y.count }
+		if y.isEmpty { return x.count }
+		var previous = Array(0...y.count)
+		var current = [Int](repeating: 0, count: y.count + 1)
+		for i in 1...x.count {
+			current[0] = i
+			for j in 1...y.count {
+				current[j] = min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (x[i - 1] == y[j - 1] ? 0 : 1))
+			}
+			swap(&previous, &current)
+		}
+		return previous[y.count]
+	}
+
+	/// The same phrase, or one that differs by a recognition slip or a few missing letters at the end
+	private static func nearlySame(_ a: String, _ b: String) -> Bool {
+		if a == b { return true }
+		let maxLength = max(a.count, b.count)
+		guard maxLength >= 8, maxLength <= 200 else { return false }
+		let (short, long) = a.count <= b.count ? (a, b) : (b, a)
+		if long.count - short.count <= 6, long.hasPrefix(short) { return true }
+		return distance(a, b) <= max(2, maxLength / 12)
+	}
+
+	private func isRecentDuplicate(_ norm: String, now: CFTimeInterval) -> Bool {
+		recentSpoken.removeAll { now - $0.time > 25 }
+		return recentSpoken.contains { Self.nearlySame($0.norm, norm) }
+	}
+
+	// MARK: Speaker names
+
+	private struct Segment {
+		let speaker: String?
+		let body: String
+	}
+
+	/// "Name: " at the start of the text, or after the end of a sentence
+	private static let labelRegex = try! NSRegularExpression(
+		pattern: #"(?:^|(?<=[.!?…"”’')\]]\s))(\p{L}[\p{L}'’.\-]*(?:\s\p{L}[\p{L}'’.\-]*){0,2}):\s*"#)
+
+	/// A short label that looks like a name: 2...24 letters, up to 3 words, starts with a capital letter
+	private static func isSpeakerLabel(_ s: String) -> Bool {
+		guard s.count >= 2, s.count <= 24, s.split(separator: " ").count <= 3 else { return false }
+		guard let first = s.first, first.isLetter, !first.isLowercase else { return false }
+		return s.allSatisfy { $0.isLetter || $0.isNumber || " .'-\u{2019}".contains($0) }
+	}
+
+	/// The name for a label, or nil if the label is not a name. A name seen before is recognised
+	/// even when the recognition lost or misread its first letter (loy -> Aloy, lavan -> Ravan).
+	private func acceptSpeaker(_ label: String, atStart: Bool) -> String? {
+		let l = label.lowercased()
+		for name in knownSpeakers {
+			let n = name.lowercased()
+			if n == l { return name }
+			if l.count >= 4, Self.distance(l, n) <= 1 { return name }
+			if atStart, l.count >= 2, n.hasSuffix(l), n.count - l.count <= 2 { return name }
+		}
+		if Self.isSpeakerLabel(label) {
+			knownSpeakers.append(label)
+			if knownSpeakers.count > 40 { knownSpeakers.removeFirst() }
+			return label
+		}
+		// One or two letters before the colon: a name whose beginning was lost; the speaker did not change
+		if atStart, label.count <= 2, label.allSatisfy({ $0.isLetter }) { return lastSpeaker ?? "?" }
+		return nil
+	}
+
+	private static func splitBracketSpeaker(_ t: String) -> (speaker: String?, body: String) {
 		for (open, close) in [("(", ")"), ("[", "]")] {
 			if t.hasPrefix(open), let end = t.firstIndex(of: Character(close)) {
 				let label = String(t[t.index(after: t.startIndex)..<end]).trimmingCharacters(in: .whitespaces)
@@ -305,26 +419,54 @@ public final class DubbingController: ObservableObject {
 		return (nil, t)
 	}
 
-	/// A short label that looks like a name: up to 3 words, starts with a capital letter, letters/digits/space . ' -
-	private static func isSpeakerLabel(_ s: String) -> Bool {
-		guard !s.isEmpty, s.count <= 24, s.split(separator: " ").count <= 3 else { return false }
-		guard let first = s.first, first.isLetter, !first.isLowercase else { return false }
-		return s.allSatisfy { $0.isLetter || $0.isNumber || " .'-\u{2019}".contains($0) }
+	/// Splits a line into parts by speaker: "Aloy: Hi. Ravan: Hello." gives two parts
+	private func splitSegments(_ text: String) -> [Segment] {
+		let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+		let ns = t as NSString
+		var cuts: [(speaker: String, range: NSRange)] = []
+		for m in Self.labelRegex.matches(in: t, range: NSRange(location: 0, length: ns.length)) {
+			let label = ns.substring(with: m.range(at: 1))
+			if let speaker = acceptSpeaker(label, atStart: m.range.location == 0) {
+				cuts.append((speaker, m.range))
+			}
+		}
+		if cuts.isEmpty {
+			let (speaker, body) = Self.splitBracketSpeaker(t)
+			if let speaker { return [Segment(speaker: acceptSpeaker(speaker, atStart: true) ?? speaker, body: body)] }
+			return [Segment(speaker: nil, body: t)]
+		}
+		var result: [Segment] = []
+		if cuts[0].range.location > 0 {
+			let lead = ns.substring(to: cuts[0].range.location).trimmingCharacters(in: .whitespacesAndNewlines)
+			if !lead.isEmpty { result.append(Segment(speaker: nil, body: lead)) }
+		}
+		for (index, cut) in cuts.enumerated() {
+			let start = cut.range.location + cut.range.length
+			let end = index + 1 < cuts.count ? cuts[index + 1].range.location : ns.length
+			let body = ns.substring(with: NSRange(location: start, length: max(0, end - start)))
+				.trimmingCharacters(in: .whitespacesAndNewlines)
+			if !body.isEmpty { result.append(Segment(speaker: cut.speaker, body: body)) }
+		}
+		return result.isEmpty ? [Segment(speaker: nil, body: t)] : result
 	}
 
+	// MARK: Text -> translation -> voice
+
 	/// Runs on the work queue.
-	private func handle(_ text: String) {
+	private func handle(_ raw: String) {
+		let text = Self.cleanBody(raw)
 		let norm = Self.normalize(text)
 		if norm.isEmpty {
 			pendingNorm = ""
+			lastSpokenNorm = ""   // the subtitle is gone, the same line may be spoken again later
 			setStatus(tr("No subtitles in the area", "Субтитрів у зоні не видно"))
 			finishCycle(after: 0)
 			return
 		}
 		onMain { self.lastRecognized = text }
-		if text != lastLoggedOCR {
-			lastLoggedOCR = text
-			DubLog.add("OCR: \(DubLog.short(text))")
+		if raw != lastLoggedOCR {
+			lastLoggedOCR = raw
+			DubLog.add("OCR: \(DubLog.short(raw))")
 		}
 		if norm == lastSpokenNorm {
 			finishCycle(after: 0)
@@ -340,28 +482,70 @@ public final class DubbingController: ObservableObject {
 		pendingNorm = ""
 		lastSpokenNorm = norm
 
-		// "Name: line" / "(Name) line" / "[Name] line": the name is not spoken; a new name means a pause
-		let (speaker, body) = Self.splitSpeaker(text)
-		let changedSpeaker = speaker != nil && speaker != lastSpeaker
-		if let speaker { lastSpeaker = speaker }
-		let bodyNorm = Self.normalize(body)
+		let parts = splitSegments(text)
+		processParts(parts, index: 0)
+	}
 
-		let sourceCode = Self.detectLanguage(body)
-		DubLog.add("Stable text: \(DubLog.short(body)) | language=\(sourceCode ?? "?")\(speaker.map { " | speaker=\($0)\(changedSpeaker ? " (new, pause)" : "")" } ?? "")")
-		if let sourceCode, sourceCode == TargetLanguage.code {
-			setStatus(tr("Subtitles are already in your language", "Субтитри вже вашою мовою"))
-			finishCycle(after: 0)
+	private func processParts(_ parts: [Segment], index: Int) {
+		guard index < parts.count else {
+			finishCycle(after: 1.0)
+			return
+		}
+		process(parts[index]) { [weak self] in
+			self?.processParts(parts, index: index + 1)
+		}
+	}
+
+	/// One part (one speaker). `done` is called on the work queue when the part is finished.
+	private func process(_ part: Segment, done: @escaping () -> Void) {
+		let body = part.body
+		let bodyNorm = Self.normalize(body)
+		if bodyNorm.isEmpty {
+			done()
+			return
+		}
+		let changedSpeaker = part.speaker != nil && part.speaker != "?" && part.speaker != lastSpeaker
+		if let speaker = part.speaker, speaker != "?" { lastSpeaker = speaker }
+
+		if isRecentDuplicate(bodyNorm, now: CACurrentMediaTime()) {
+			DubLog.add("Skipped: nearly the same as a phrase spoken a moment ago: \(DubLog.short(body, 60))")
+			done()
+			return
+		}
+
+		// Language of the subtitles: short or unclear text takes the language of the previous lines
+		let detected = Self.detectLanguage(body)
+		let words = body.split(separator: " ").count
+		var sourceCode = detected.code
+		if detected.code != nil, detected.confidence >= 0.7, words >= 3 {
+			lastLanguage = detected.code
+		} else if let last = lastLanguage {
+			if sourceCode != last { DubLog.add("Language unclear (\(sourceCode ?? "?"), \(Int(detected.confidence * 100))%), assuming \(last)") }
+			sourceCode = last
+		}
+		DubLog.add("Text: \(DubLog.short(body)) | language=\(sourceCode ?? "?")\(part.speaker.map { " | speaker=\($0)\(changedSpeaker ? " (new, pause)" : "")" } ?? "")")
+
+		// Subtitles already in the target language: speak them as they are (if the user wants), no translation
+		if let sourceCode, TargetLanguage.base(of: sourceCode) == TargetLanguage.baseCode {
+			if speakSameLanguage {
+				DubLog.add("Subtitles are already in the target language: speaking without translation")
+				setStatus(tr("Speaking (no translation needed)", "Озвучую (переклад не потрібен)"))
+				deliver(body, pause: changedSpeaker, norm: bodyNorm, done: done)
+			} else {
+				setStatus(tr("Subtitles are already in your language", "Субтитри вже вашою мовою"))
+				done()
+			}
 			return
 		}
 
 		if let hit = cache[bodyNorm] {
 			setStatus(tr("Speaking (from memory)", "Озвучую (з пам'яті)"))
-			deliver(hit, pause: changedSpeaker)
+			deliver(hit, pause: changedSpeaker, norm: bodyNorm, done: done)
 			return
 		}
 
 		setStatus(translatesWithGemini ? tr("Translating (Gemini)...", "Переклад (Gemini)...")
-		                       : tr("Translating on the device...", "Переклад на пристрої..."))
+		                               : tr("Translating on the device...", "Переклад на пристрої..."))
 		let translateStarted = CFAbsoluteTimeGetCurrent()
 		translate(body, sourceCode: sourceCode) { [weak self] result in
 			guard let self = self else { return }
@@ -372,7 +556,7 @@ public final class DubbingController: ObservableObject {
 					self.cache[bodyNorm] = outcome.text
 					if self.cache.count > 300 { self.cache.removeAll() }
 					self.setStatus(tr("Speaking (", "Озвучую (") + outcome.provider + ")")
-					self.deliver(outcome.text, pause: changedSpeaker)
+					self.deliver(outcome.text, pause: changedSpeaker, norm: bodyNorm, done: done)
 				case .failure(let failure):
 					DubLog.add("Translation FAILED after \(DubLog.ms(since: translateStarted)) ms: \(DubLog.short(failure.message, 200))")
 					self.lastSpokenNorm = ""   // let the same line be tried again
@@ -447,9 +631,12 @@ public final class DubbingController: ObservableObject {
 		return created
 	}
 
-	private func deliver(_ translated: String, pause: Bool) {
-		onMain { self.lastTranslation = translated }
-		speech.speak(translated, pause: pause)
-		finishCycle(after: 1.0)
+	/// Sends the text to the voice. Work queue only.
+	private func deliver(_ spoken: String, pause: Bool, norm: String, done: @escaping () -> Void) {
+		recentSpoken.append((norm: norm, time: CACurrentMediaTime()))
+		if recentSpoken.count > 8 { recentSpoken.removeFirst() }
+		onMain { self.lastTranslation = spoken }
+		speech.speak(spoken, pause: pause)
+		done()
 	}
 }

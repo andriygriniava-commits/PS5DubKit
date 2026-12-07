@@ -228,6 +228,43 @@ final class GeminiTranslator {
 	// MARK: - Voice (Gemini TTS)
 
 	private let ttsModels = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]
+	private let blockKey = "Dub.voiceBlockedUntil"
+
+	/// Called on the main queue when the voice limit starts or ends
+	var onVoiceBlockChanged: ((Date?) -> Void)?
+
+	/// Until when Gemini voice requests are paused because the quota is used up (nil = not paused)
+	var voiceBlockedUntil: Date? {
+		let t = defaults.double(forKey: blockKey)
+		return t > Date().timeIntervalSince1970 ? Date(timeIntervalSince1970: t) : nil
+	}
+
+	func clearVoiceBlock() {
+		defaults.removeObject(forKey: blockKey)
+		DispatchQueue.main.async { self.onVoiceBlockChanged?(nil) }
+	}
+
+	private func blockVoice(for seconds: TimeInterval) {
+		let until = Date().addingTimeInterval(max(seconds, 5))
+		defaults.set(until.timeIntervalSince1970, forKey: blockKey)
+		DubLog.add("Gemini voice paused until \(timeText(until)): the quota is used up")
+		DispatchQueue.main.async { self.onVoiceBlockChanged?(until) }
+	}
+
+	/// Google tells in the 429 answer when to try again, e.g. "retryDelay": "42041s"
+	private func retryDelay(_ data: Data?) -> TimeInterval? {
+		guard let data,
+		      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+		      let error = json["error"] as? [String: Any],
+		      let details = error["details"] as? [[String: Any]] else { return nil }
+		for detail in details {
+			if let delay = detail["retryDelay"] as? String,
+			   let value = Double(delay.trimmingCharacters(in: CharacterSet(charactersIn: "s"))) {
+				return value
+			}
+		}
+		return nil
+	}
 
 	/// Speech audio (WAV) for a text, in the chosen Gemini voice.
 	func synthesize(_ text: String, voice: String, completion: @escaping (Result<Data, TranslationFailure>) -> Void) {
@@ -236,12 +273,20 @@ final class GeminiTranslator {
 			completion(.failure(TranslationFailure(message: tr("Gemini key is not set", "Ключ Gemini не задано"), isQuota: false)))
 			return
 		}
-		speak(text, voice: voice, key: key, index: 0, skipped: [], completion: completion)
+		if let until = voiceBlockedUntil {
+			completion(.failure(TranslationFailure(message: tr("Voice limit reached until ", "Ліміт голосу вичерпано до ") + timeText(until), isQuota: true)))
+			return
+		}
+		speak(text, voice: voice, key: key, index: 0, quotaDelays: [], skipped: [], completion: completion)
 	}
 
-	private func speak(_ text: String, voice: String, key: String, index: Int, skipped: [String],
+	private func speak(_ text: String, voice: String, key: String, index: Int, quotaDelays: [TimeInterval], skipped: [String],
 	                   completion: @escaping (Result<Data, TranslationFailure>) -> Void) {
 		guard index < ttsModels.count else {
+			// Every voice model answered "quota": pause until the earliest time Google allows
+			if quotaDelays.count == ttsModels.count {
+				blockVoice(for: quotaDelays.min() ?? 1800)
+			}
 			completion(.failure(TranslationFailure(message: tr("Voice models unavailable: ", "Моделі голосу недоступні: ") + skipped.joined(separator: ", "), isQuota: true)))
 			return
 		}
@@ -273,7 +318,9 @@ final class GeminiTranslator {
 			if http.statusCode == 429 || http.statusCode == 404 || http.statusCode == 503 {
 				var next = skipped
 				next.append("\(model): \(http.statusCode)")
-				self.speak(text, voice: voice, key: key, index: index + 1, skipped: next, completion: completion)
+				var delays = quotaDelays
+				if http.statusCode == 429 { delays.append(self.retryDelay(data) ?? 1800) }
+				self.speak(text, voice: voice, key: key, index: index + 1, quotaDelays: delays, skipped: next, completion: completion)
 				return
 			}
 			guard http.statusCode == 200 else {
