@@ -344,7 +344,7 @@ final class GeminiTranslator {
 	}
 
 	/// The test answer was a ready WAV (24 kHz, mono, 16 bit). If a raw PCM ever comes back, wrap it so the player accepts it.
-	private static func asWAV(_ audio: Data, mime: String) -> Data {
+	static func asWAV(_ audio: Data, mime: String) -> Data {
 		if audio.starts(with: [0x52, 0x49, 0x46, 0x46]) { return audio }   // "RIFF"
 		var rate: UInt32 = 24000
 		if let range = mime.range(of: "rate="), let value = UInt32(mime[range.upperBound...].prefix { $0.isNumber }) { rate = value }

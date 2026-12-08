@@ -135,6 +135,7 @@ public final class DubbingController: ObservableObject {
 	// MARK: Internals
 
 	private let translator = GeminiTranslator()
+	private let liveVoice = LiveVoice()
 	private let speech = SpeechOutput()
 	private let ciContext = CIContext()
 	private let work = DispatchQueue(label: "dubbing.work", qos: .userInitiated)
@@ -176,10 +177,10 @@ public final class DubbingController: ObservableObject {
 		mirrorRegion = region
 		speech.speed = speed
 		speech.geminiVoice = geminiVoice
-		let gemini = translator
-		speech.synthesize = { text, voice, done in gemini.synthesize(text, voice: voice, completion: done) }
+		let live = liveVoice
+		speech.synthesize = { text, voice, done in live.synthesize(text, voice: voice, completion: done) }
 		speech.onNote = { [weak self] note in self?.setStatus(note) }
-		speech.blockedUntil = { gemini.voiceBlockedUntil }
+		speech.blockedUntil = { live.blockedUntil }
 		speech.onVoiceUsed = { [weak self] name in
 			guard let self = self, self.isTesting else { return }
 			self.testResult = tr("Spoken by: ", "Говорить: ") + name
@@ -188,8 +189,8 @@ public final class DubbingController: ObservableObject {
 			guard let self = self, self.isTesting else { return }
 			self.isTesting = false
 		}
-		voiceBlockedUntil = gemini.voiceBlockedUntil
-		gemini.onVoiceBlockChanged = { [weak self] until in self?.voiceBlockedUntil = until }
+		voiceBlockedUntil = live.blockedUntil
+		live.onBlockChanged = { [weak self] until in self?.voiceBlockedUntil = until }
 		applyVoiceChoice()
 		voiceInfo = speech.voiceDescription
 	}
@@ -212,7 +213,7 @@ public final class DubbingController: ObservableObject {
 		guard !isTesting else { return }
 		isTesting = true
 		testResult = tr("Speaking...", "Говорю...")
-		translator.clearVoiceBlock()
+		liveVoice.clearBlock()
 		DubLog.add("Voice: test requested by the user")
 		voiceInfo = speech.voiceDescription
 		speech.speak(tr("Hello! This is a voice test.", "Привіт! Це перевірка озвучки."))

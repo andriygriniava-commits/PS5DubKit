@@ -15,14 +15,14 @@ func timeText(_ date: Date) -> String {
 	return f.string(from: date)
 }
 
-/// Text about the Gemini voice limit: seconds for a short pause (per-minute limit), a time for a long one (daily limit)
+/// Text about a pause of the Gemini voice: seconds for a short one, a time for a long one
 func limitText(_ until: Date) -> String {
 	let seconds = Int(until.timeIntervalSinceNow.rounded(.up))
 	if seconds <= 90 {
 		let n = max(seconds, 1)
-		return tr("Gemini voice limit, retry in \(n) s", "Ліміт голосу Gemini, спробую за \(n) с")
+		return tr("Gemini voice paused, retry in \(n) s", "Голос Gemini на паузі, спробую за \(n) с")
 	}
-	return tr("Gemini voice limit reached until ", "Ліміт голосу Gemini вичерпано до ") + timeText(until)
+	return tr("Gemini voice paused until ", "Голос Gemini на паузі до ") + timeText(until)
 }
 
 /// Removes ellipses (the voice must not read them): a short pause stays in the middle, nothing at the end

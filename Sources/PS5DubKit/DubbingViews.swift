@@ -129,8 +129,8 @@ public struct DubbingSettingsPage: View {
 			} header: {
 				Text(tr("Voice", "Голос"))
 			} footer: {
-				Text(tr("The system voice works without internet. The Gemini voice sounds better but needs a key and internet, and uses the key's daily limit; if it fails, the system voice speaks instead.",
-				        "Системний голос працює без інтернету. Голос Gemini звучить якісніше, але потребує ключа й інтернету та витрачає добовий ліміт ключа; якщо він недоступний, говоритиме системний."))
+				Text(tr("The system voice works without internet. The Gemini voice sounds better and starts faster but needs a key and internet; if it fails, the system voice speaks and Gemini is tried again after a short pause.",
+				        "Системний голос працює без інтернету. Голос Gemini звучить якісніше й стартує швидше, але потребує ключа й інтернету; якщо він недоступний, говорить системний, а Gemini пробується знову після короткої паузи."))
 			}
 
 			Section {
